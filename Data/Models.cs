@@ -28,6 +28,56 @@ public sealed class LedgerEntry
     /// <summary>Name des Gehilfen bei Retainer-Verkäufen (leer bei allem anderen).</summary>
     public string Retainer { get; set; } = "";
 
+    /// <summary>Amount shown in a retainer sale notice, before reconciliation with the observed payout.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ReportedSaleGil { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ListingGrossGil { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public uint RetainerSaleLogId { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ManuallyItemized { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public RetainerPayoutStatus PayoutStatus { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RetainerMatchingDetails? MatchingDetails { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? RetainerBalanceBeforeUtc { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PossibleDuplicatePayout { get; set; }
+
+    [JsonIgnore]
+    public long CountedGil => PossibleDuplicatePayout ? 0 : TotalGil;
+
+    internal LedgerEntry WithPayoutStatus(RetainerPayoutStatus status, RetainerMatchingDetails? details)
+    {
+        var copy = (LedgerEntry)MemberwiseClone();
+        copy.PayoutStatus = status;
+        copy.MatchingDetails = details ?? MatchingDetails;
+        return copy;
+    }
+
+    internal LedgerEntry WithPossibleDuplicatePayout()
+    {
+        var copy = (LedgerEntry)MemberwiseClone();
+        copy.PossibleDuplicatePayout = true;
+        return copy;
+    }
+
+    internal LedgerEntry WithNote(string note)
+    {
+        var copy = (LedgerEntry)MemberwiseClone();
+        copy.Note = note;
+        return copy;
+    }
+
     [JsonIgnore]
     public long UnitGil => Quantity > 0 ? TotalGil / Quantity : TotalGil;
 
@@ -35,9 +85,9 @@ public sealed class LedgerEntry
     [JsonIgnore]
     public bool Paired { get; set; }
 
-    /// <summary>Reparaturen und sonstige Gil-Änderungen: gehören in den Tab "Ausgaben", nicht zu den Item-Verkäufen.</summary>
+    /// <summary>Reparaturen, Teleports und sonstige Gil-Änderungen gehören in den Tab "Ausgaben".</summary>
     [JsonIgnore]
-    public bool IsExpenseEntry => Source == EntrySources.Repair || Source == EntrySources.Other || ItemName == SpecialItems.Repair;
+    public bool IsExpenseEntry => Source is EntrySources.Repair or EntrySources.Teleport or EntrySources.Other || ItemName == SpecialItems.Repair;
 }
 
 /// <summary>Gil-Stand eines Charakters (plus zuletzt bekannte Retainer-Gil) zu einem Zeitpunkt.</summary>
@@ -46,21 +96,6 @@ public sealed class GilSnapshot
     public DateTime TimeUtc { get; set; }
     public long Gil { get; set; }
     public long RetainerGil { get; set; }
-}
-
-/// <summary>Ein Eintrag in der Angebotsliste eines Gehilfen.</summary>
-public sealed class ListedItem
-{
-    public uint ItemId { get; set; }
-    public bool Hq { get; set; }
-    public int Qty { get; set; }
-}
-
-/// <summary>Zuletzt gesehene Marktbrett-Angebote eines Gehilfen (zum Erkennen von Verkäufen beim nächsten Besuch).</summary>
-public sealed class RetainerListing
-{
-    public DateTime TimeUtc { get; set; } = DateTime.UtcNow;
-    public List<ListedItem> Items { get; set; } = new();
 }
 
 /// <summary>Gil-Stand zu Beginn des Tages (für "Heute"), bleibt bei Relog erhalten.</summary>
@@ -74,12 +109,34 @@ public sealed class LedgerData
 {
     public Dictionary<string, DaySession> Sessions { get; set; } = new();
 
-    /// <summary>Angebotslisten je Charakter und Gehilfe.</summary>
-    public Dictionary<string, Dictionary<string, RetainerListing>> Listings { get; set; } = new();
     public List<LedgerEntry> Entries { get; set; } = new();
     public Dictionary<string, List<GilSnapshot>> Snapshots { get; set; } = new();
     public Dictionary<string, Dictionary<string, long>> Retainers { get; set; } = new();
+    public Dictionary<ulong, RetainerMarketSnapshot> RetainerMarkets { get; set; } = new();
+    public Dictionary<ulong, ActiveRetainerBalance> ActiveRetainerBalances { get; set; } = new();
+    public Dictionary<ulong, PendingRetainerListings> PendingRetainerListings { get; set; } = new();
+    public List<LedgerEntry> UnresolvedPurchaseEvidence { get; set; } = new();
 }
+
+public enum RetainerPayoutStatus { Unknown, NoBaseline, WaitingForListings, NoMatch, Ambiguous }
+
+public sealed record PendingRetainerListings(RetainerMarketSnapshot Before, DateTime UntilUtc,
+    IReadOnlyList<RetainerListingExclusion>? Exclusions = null);
+
+public sealed record RetainerListingExclusion(RetainerMarketListing Listing, string Reason);
+
+public sealed record RetainerMatchingDetails(DateTime BeforeUtc, DateTime AfterUtc, long ComparedGil,
+    IReadOnlyList<RetainerMarketListing> Candidates, IReadOnlyList<RetainerListingExclusion> Exclusions);
+
+internal sealed record PayoutItem(uint ItemId, string Name, bool IsHq, int Quantity, long Net);
+
+public sealed record ActiveRetainerBalance(string Character, string Retainer, long Gil,
+    DateTime ObservedUtc = default, bool FromBellList = false, DateTime UnchangedSinceUtc = default);
+
+public sealed record RetainerMarketListing(int Slot, uint ItemId, bool IsHq, int Quantity, long UnitPrice);
+
+public sealed record RetainerMarketSnapshot(ulong CharacterId, ulong RetainerId, string Character, string Retainer,
+    string World, DateTime TimeUtc, long Gil, IReadOnlyList<RetainerMarketListing> Listings);
 
 public readonly record struct Totals(long Sales, long Purchases, int SaleCount, int PurchaseCount)
 {
@@ -109,7 +166,9 @@ public static class EntrySources
     public const string Npc = "NPC";
     public const string Market = "Market";
     public const string Retainer = "Retainer";
+    public const string SoldToRetainer = "SoldToRetainer";
     public const string Repair = "Repair";
+    public const string Teleport = "Teleport";
     public const string Other = "Other";
     public const string Manual = "Manual";
 }
@@ -118,7 +177,9 @@ public static class EntrySources
 public static class SpecialItems
 {
     public const string Repair = "@repair";
+    public const string Teleport = "@teleport";
     public const string Other = "@other";
+    public const string MarketPurchaseBatch = "@market-purchase-batch";
     public const string RetainerPrefix = "@retainer:";
 
     public static string Retainer(string retainerName) => RetainerPrefix + retainerName;

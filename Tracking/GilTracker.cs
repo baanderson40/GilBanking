@@ -1,9 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading.Tasks;
+using System.Text;
+using System.Text.Json;
+using Dalamud.Game.Chat;
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using Lumina.Excel.Sheets;
 
 namespace GilBanking.Tracking;
@@ -16,6 +21,11 @@ namespace GilBanking.Tracking;
 public sealed unsafe class GilTracker : IDisposable
 {
     private const uint GilItemId = 1;
+    private const uint TeleportActionId = 5;
+    private const uint TeleportGeneralActionId = 7;
+    private const float TeleportCastEndTolerance = 0.75f;
+    private static readonly TimeSpan TeleportPaymentWindow = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan TeleportLoadingWindow = TimeSpan.FromMinutes(1);
 
     /// <summary>Fenster, die bei einer Gil-Änderung auf "offen" geprüft werden (für die Zuordnung und die Fehlersuche).</summary>
     private static readonly string[] CandidateAddons =
@@ -44,39 +54,17 @@ public sealed unsafe class GilTracker : IDisposable
 
     // Sonstige Gil-Änderungen warten kurz, ob eine Retainer-Bewegung dazu passt (Ein-/Auszahlung).
     private readonly List<(long Delta, DateTime At, string Note, string Key)> pendingOther = new();
-    private readonly List<(long Signed, DateTime At)> retainerMoves = new();
-
-    private readonly UniversalisClient market;
-
-    // Gehilfen-Angebote: beim ersten stabilen Auslesen nach dem Rufen wird mit der gespeicherten Liste verglichen.
-    private sealed class PendingSale
-    {
-        public string Character = "";
-        public string Retainer = "";
-        public List<ListedItem> Sold = new();
-        public DateTime At;
-        public Task<double[]>? PriceTask;
-        public double[]? Weights;
-    }
-
-    /// <summary>
-    /// So lange wartet ein erkannter Verkauf (Listing-Diff) auf die zugehörige Gil-Einnahme des Gehilfen. Kommt innerhalb
-    /// dieser Zeit keine, war es kein Verkauf (z. B. selbst entferntes Angebot) und der Diff wird verworfen.
-    /// </summary>
-    private static readonly TimeSpan SaleGrace = TimeSpan.FromMinutes(3);
-
-    private readonly List<PendingSale> pendingSales = new();
-    private DateTime nextListingCheck;
-    private string? activeRetainer;
-    private string listingSig = "";
-    private int listingStable;
-    private bool listingDiffDone;
+    private readonly List<(string Character, long Signed, DateTime At)> retainerMoves = new();
 
     private readonly IFramework framework;
+    private readonly IChatGui chat;
     private readonly IObjectTable objectTable;
+    private readonly ICondition condition;
+    private readonly IClientState clientState;
     private readonly IGameGui gameGui;
     private readonly IDataManager data;
     private readonly Ledger ledger;
+    private readonly PurchaseTracker purchases;
     private readonly Configuration config;
 
     private DateTime nextCheck = DateTime.MinValue;
@@ -90,33 +78,208 @@ public sealed unsafe class GilTracker : IDisposable
     private long fastLast = -1;
     private int fastZeroStrikes;
     private readonly List<string> recentGil = new();
+    private static readonly string[] PurchaseAddons = { "Shop", "InclusionShop", "ItemSearch", "ItemSearchResult" };
+    private static readonly string[] RetainerCaptureAddons =
+    {
+        "Bank", "RetainerList", "RetainerSellList", "RetainerSell", "RetainerGrid", "InventoryRetainer",
+        "InventoryRetainerLarge", "SelectString",
+    };
+    private const int PurchaseCaptureLimit = 160;
+    private readonly object purchaseCaptureLock = new();
+    private readonly List<string> purchaseCapture = new();
+    private DateTime purchaseCaptureUntil;
+    private bool captureRetainers;
+    private (string Character, DateTime Until, bool Loading)? pendingTeleport;
+    private (LedgerEntry Entry, DateTime Until, bool Loading)? pendingTeleportExpense;
+    private bool teleportCastCharged;
 
     // Retainer: Gil-Stand wird jede Sekunde mit dem letzten bekannten Wert verglichen.
     private DateTime nextRetainer = DateTime.MinValue;
     private readonly List<(long Amount, DateTime At)> outflows = new();
+    private readonly List<(string Character, long Gil, DateTime At)> directSaleCredits = new();
+    private readonly List<(string Character, ulong RetainerId, long Balance, DateTime At)> retainerWithdrawals = new();
 
     public string? CharacterKey { get; private set; }
-    public long CurrentGil { get; private set; }
-    public long SessionStartGil { get; private set; }
     public bool HasSession { get; private set; }
 
-    public GilTracker(IFramework framework, IObjectTable objectTable, IGameGui gameGui, IDataManager data,
-                      Ledger ledger, Configuration config, UniversalisClient market)
+    public GilTracker(IFramework framework, IChatGui chat, IObjectTable objectTable, ICondition condition, IClientState clientState,
+                      IGameGui gameGui, IDataManager data, Ledger ledger, Configuration config)
     {
-        this.market = market;
         this.framework = framework;
+        this.chat = chat;
         this.objectTable = objectTable;
+        this.condition = condition;
+        this.clientState = clientState;
         this.gameGui = gameGui;
         this.data = data;
         this.ledger = ledger;
+        purchases = new PurchaseTracker(ledger);
         this.config = config;
         framework.Update += OnUpdate;
+        chat.LogMessage += ObserveTransactionLog;
+        chat.LogMessage += CapturePurchaseLog;
     }
 
     /// <summary>Letzte erkannte Gil-Änderungen mit offenen Fenstern (für die Fehlersuche).</summary>
     public List<string> RecentGilChanges() => recentGil.ToList();
 
-    private string? CurrentKey()
+    public (bool Active, int Count) PurchaseCaptureStatus()
+    {
+        lock (purchaseCaptureLock) return (IsPurchaseCaptureActive(DateTime.UtcNow), purchaseCapture.Count);
+    }
+
+    public void StartPurchaseCapture(bool retainers = false)
+    {
+        lock (purchaseCaptureLock)
+        {
+            purchaseCapture.Clear();
+            captureRetainers = retainers;
+            purchaseCaptureUntil = DateTime.UtcNow.AddSeconds(90);
+        }
+    }
+
+    public void StopPurchaseCapture()
+    {
+        lock (purchaseCaptureLock) purchaseCaptureUntil = default;
+    }
+
+    public string CopyPurchaseCapture()
+    {
+        lock (purchaseCaptureLock)
+            return $"GilBanking {(captureRetainers ? "retainer" : "purchase")} capture (UTC)\n" + string.Join("\n", purchaseCapture);
+    }
+
+    internal void CaptureRetainer(string line)
+    {
+        var now = DateTime.UtcNow;
+        lock (purchaseCaptureLock)
+        {
+            if (captureRetainers && IsPurchaseCaptureActive(now))
+                purchaseCapture.Add($"{now:HH:mm:ss.fff} {line}");
+        }
+    }
+
+    private bool IsPurchaseCaptureActive(DateTime now)
+        => now < purchaseCaptureUntil && purchaseCapture.Count < PurchaseCaptureLimit;
+
+    internal void ObserveBuybackNotice(LedgerEntry entry) => purchases.Observe(entry, fromLog: false, fromBuybackNotice: true);
+
+    private void ObserveTransactionLog(ILogMessage message)
+    {
+        var id = message.LogMessageId;
+        if (id == 736)
+        {
+            var order = ItemOrderModule.Instance();
+            var character = CurrentKey();
+            if (character != null && order != null && order->ActiveRetainerId != 0)
+            {
+                var retainerId = order->ActiveRetainerId;
+                var balance = ledger.ActiveRetainerGil(character, retainerId);
+                if (balance > 0)
+                    retainerWithdrawals.Add((character, retainerId, balance.Value, DateTime.UtcNow));
+            }
+            return;
+        }
+        var source = id switch
+        {
+            1687 or 1689 when config.TrackNpcShop => EntrySources.Npc,
+            734 when config.TrackMarketBuys => EntrySources.Market,
+            1688 when config.TrackNpcShop && HasSelectedRetainer() => EntrySources.SoldToRetainer,
+            1688 when config.TrackNpcShop => EntrySources.Npc,
+            745 or 748 when config.TrackRetainerSales => EntrySources.Retainer,
+            _ => null,
+        };
+        if (source == null) return;
+
+        try
+        {
+            var now = DateTime.UtcNow;
+            var character = CurrentKey();
+            // 745/748 include the market town first and report net gil in parameter 4.
+            var retainerMarket = source == EntrySources.Retainer;
+            if (character == null || !message.TryGetIntParameter(retainerMarket ? 1 : 0, out var rawItem) || rawItem <= 0)
+                return;
+
+            var quantity = 1;
+            if (id != 748 && (!message.TryGetIntParameter(retainerMarket ? 2 : 1, out quantity) || quantity <= 0))
+                return;
+            var total = 0;
+            if (source != EntrySources.Market &&
+                (!message.TryGetIntParameter(retainerMarket ? 4 : 2, out total) || total <= 0))
+                return;
+
+            var itemId = NormalizeItemId((ulong)rawItem);
+            if (itemId == 0) return;
+            var entry = new LedgerEntry
+            {
+                Kind = id is 1688 or 745 or 748 ? EntryKind.Sale : EntryKind.Purchase,
+                TimeUtc = now,
+                ItemId = itemId,
+                ItemName = Items.NameOf(itemId),
+                IsHq = rawItem >= 1_000_000,
+                Quantity = quantity,
+                TotalGil = total,
+                Character = character,
+                Source = source,
+                ReportedSaleGil = retainerMarket ? total : null,
+                RetainerSaleLogId = retainerMarket ? id : 0,
+            };
+            if (entry.Kind == EntryKind.Purchase || source == EntrySources.Npc)
+            {
+                purchases.Observe(entry, fromLog: true);
+                return;
+            }
+
+            ledger.AddEntry(entry);
+            if (source == EntrySources.SoldToRetainer)
+                directSaleCredits.Add((character, total, now));
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Error(ex, "GilBanking: could not read a transaction log.");
+        }
+    }
+
+    private void CapturePurchaseLog(ILogMessage message)
+    {
+        var now = DateTime.UtcNow;
+        lock (purchaseCaptureLock)
+        {
+            if (!IsPurchaseCaptureActive(now)) return;
+
+            var selectedRetainer = HasSelectedRetainer();
+            var windows = (captureRetainers ? RetainerCaptureAddons : PurchaseAddons).Where(IsAddonVisible).ToArray();
+            if (captureRetainers)
+            {
+                if (!selectedRetainer && message.LogMessageId is not (745 or 748 or 736 or 737 or 1688)) return;
+            }
+            else if (windows.Length == 0 && message.LogMessageId is not (734 or 735 or 1687 or 1688 or 1689)) return;
+
+            var line = new StringBuilder($"{now:HH:mm:ss.fff} LOG id={message.LogMessageId} windows=[{string.Join(", ", windows)}]");
+            if (captureRetainers || message.LogMessageId == 1688)
+                line.Append($" retainerSelected={selectedRetainer}");
+            for (var i = 0; i < message.ParameterCount; i++)
+            {
+                line.Append($" p{i}=");
+                if (message.TryGetIntParameter(i, out var number))
+                    line.Append(number);
+                else if (message.TryGetStringParameter(i, out var text))
+                    line.Append(JsonSerializer.Serialize(text.ExtractText()))
+                        .Append(" hex=").Append(Convert.ToHexString(text.Data.Span));
+                else
+                    line.Append("<unsupported>");
+            }
+            purchaseCapture.Add(line.ToString());
+        }
+    }
+
+    private static bool HasSelectedRetainer()
+    {
+        var order = ItemOrderModule.Instance();
+        return order != null && order->ActiveRetainerId != 0;
+    }
+
+    internal string? CurrentKey()
     {
         var player = objectTable.LocalPlayer;
         if (player == null) return null;
@@ -131,6 +294,7 @@ public sealed unsafe class GilTracker : IDisposable
         try
         {
             FastCheck(now);
+            purchases.Flush(now);
         }
         catch (Exception ex)
         {
@@ -170,7 +334,7 @@ public sealed unsafe class GilTracker : IDisposable
             // Beim Login kann kurz 0 gelesen werden: Der Tagesstartwert darf nie aus so einem Wert entstehen.
             if (gil == 0 && !HasSession) return;
 
-            var ret = ReadRetainers(key);
+            var ret = ledger.RetainerTotal(key);
 
             if (!HasSession || key != CharacterKey)
             {
@@ -180,9 +344,7 @@ public sealed unsafe class GilTracker : IDisposable
             }
 
             // "Heute": der Startwert des Tages bleibt bei Relog erhalten und wird erst bei einem neuen Tag zurückgesetzt.
-            SessionStartGil = ledger.DayStart(key, gil, lastGil);
-
-            CurrentGil = gil;
+            ledger.DayStart(key, gil, lastGil);
 
             if (gil != lastGil || ret != lastRet || (now - lastSnapUtc).TotalMinutes >= 30)
             {
@@ -207,28 +369,18 @@ public sealed unsafe class GilTracker : IDisposable
         if (now < nextFast) return;
         nextFast = now.AddMilliseconds(250);
 
-        if (objectTable.LocalPlayer == null)
-        {
-            // Beim Teleport (Ladebildschirm) bleiben wartende Einträge erhalten und werden danach gebucht.
-            fastLast = -1;
-            return;
-        }
+        var player = objectTable.LocalPlayer;
+        var loading = condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51];
+        ResolveTeleportExpense(now, loading);
+        if (!ObserveTeleport(now, player, loading)) return;
 
         PollAddons(now);
         ProcessPendingOther(now);
 
-        if (now >= nextListingCheck)
-        {
-            nextListingCheck = now.AddSeconds(1);
-            CheckRetainerListings();
-            ProcessPendingSales(now);
-        }
-
         if (now >= nextRetainer)
         {
             nextRetainer = now.AddSeconds(1);
-            var rkey = CharacterKey ?? CurrentKey();
-            if (rkey != null) ReadRetainers(rkey);
+            ledger.ReconcileRetainerSales(now);
         }
 
         var im = InventoryManager.Instance();
@@ -244,29 +396,124 @@ public sealed unsafe class GilTracker : IDisposable
         fastZeroStrikes = 0;
 
         if (fastLast >= 0 && gil != fastLast)
-            OnGilChanged(gil - fastLast);
+            OnGilChanged(gil - fastLast, now);
         fastLast = gil;
     }
 
-    private void OnGilChanged(long delta)
+    /// <summary>Tracks the cast and indicates when it is safe to compare the wallet across a zone change.</summary>
+    private bool ObserveTeleport(DateTime now, IPlayerCharacter? player, bool loading)
     {
-        var now = DateTime.UtcNow;
+        if (pendingTeleport is { } expired && now >= expired.Until)
+        {
+            if (expired.Loading) fastLast = -1;
+            pendingTeleport = null;
+        }
+
+        if (player == null || (loading && pendingTeleport.HasValue))
+        {
+            // A teleport can charge on arrival. Keep the pre-zone balance, but never bridge a logout.
+            if (pendingTeleport is { Loading: true }) return false;
+            if (loading && pendingTeleport is { } teleport)
+                pendingTeleport = (teleport.Character, now + TeleportLoadingWindow, true);
+            else
+            {
+                pendingTeleport = null;
+                fastLast = -1;
+            }
+            teleportCastCharged = false;
+            return false;
+        }
+
+        if (pendingTeleport is { Loading: true } arrival)
+        {
+            fastZeroStrikes = 0;
+            if (arrival.Character == CurrentKey())
+                pendingTeleport = (arrival.Character, now + TeleportPaymentWindow, false);
+            else
+            {
+                pendingTeleport = null;
+                fastLast = -1;
+            }
+        }
+
+        if (!IsTeleportCast(player)) teleportCastCharged = false;
+        else if (!teleportCastCharged && player.TotalCastTime - player.CurrentCastTime <= TeleportCastEndTolerance &&
+                 CurrentKey() is { } character)
+            pendingTeleport = (character, now + TeleportPaymentWindow, false);
+        return true;
+    }
+
+    private static bool IsTeleportCast(IPlayerCharacter player) => player.IsCasting &&
+        ((player.CastActionType == (uint)ActionType.Action && player.CastActionId == TeleportActionId) ||
+         (player.CastActionType == (uint)ActionType.GeneralAction && player.CastActionId == TeleportGeneralActionId));
+
+    private void ResolveTeleportExpense(DateTime now, bool loading)
+    {
+        if (pendingTeleportExpense is not { } pending) return;
+
+        // The deduction can arrive before the territory changes. Wait through loading when it does.
+        if (loading && !pending.Loading)
+        {
+            pendingTeleportExpense = (pending.Entry, now + TeleportLoadingWindow, true);
+            return;
+        }
+
+        var character = loading ? null : CurrentKey();
+        if (character == pending.Entry.Character && (pending.Loading || now >= pending.Until))
+            SaveTeleportExpense(clientState.TerritoryType);
+        else if (now >= pending.Until || (character != null && character != pending.Entry.Character))
+            SaveTeleportExpense();
+    }
+
+    private void SaveTeleportExpense(uint territoryId = 0)
+    {
+        if (pendingTeleportExpense is not { } pending) return;
+        pendingTeleportExpense = null;
+
+        try
+        {
+            if (territoryId != 0 && data.GetExcelSheet<TerritoryType>().TryGetRow(territoryId, out var territory))
+            {
+                var name = territory.PlaceName.ValueNullable?.Name.ToString();
+                if (string.IsNullOrWhiteSpace(name))
+                    name = territory.PlaceNameZone.ValueNullable?.Name.ToString();
+                pending.Entry.Note = name ?? "";
+            }
+        }
+        finally
+        {
+            ledger.AddEntry(pending.Entry);
+        }
+    }
+
+    private void OnGilChanged(long delta, DateTime now)
+    {
         var open = OpenAddons(now);
         var hovered = NormalizeItemId(gameGui.HoveredItem);
 
         // Für die Fehlersuche: zusätzlich alle weiteren bekannten Fenster, die gerade offen sind.
         var visibleNow = CandidateAddons.Where(IsAddonVisible).ToList();
         var shown = open.Union(visibleNow).ToList();
+        lock (purchaseCaptureLock)
+        {
+            if (IsPurchaseCaptureActive(now))
+            {
+                var windows = captureRetainers
+                    ? RetainerCaptureAddons.Where(IsAddonVisible)
+                    : shown.Intersect(PurchaseAddons);
+                var retainerContext = captureRetainers ? $" retainerSelected={HasSelectedRetainer()}" : "";
+                purchaseCapture.Add($"{now:HH:mm:ss.fff} WALLET delta={delta:+0;-0;0} windows=[{string.Join(", ", windows)}] hoveredItem={hovered}{retainerContext}");
+            }
+        }
         recentGil.Insert(0, $"{(delta > 0 ? "+" : "")}{delta:N0} | {(shown.Count > 0 ? string.Join(", ", shown) : "-")} | item {hovered}");
         if (recentGil.Count > 30) recentGil.RemoveAt(recentGil.Count - 1);
 
-        var key = CharacterKey ?? CurrentKey();
+        var key = CurrentKey();
         if (key == null) return;
 
         var total = Math.Abs(delta);
 
-        // Jede Ausgabe merken: Einzahlungen beim Retainer (Gil wandert vom Charakter zum Retainer) sind keine Verkäufe.
-        if (delta < 0) RememberOutflow(total);
+        if (delta < 0 && open.Contains("Bank")) RememberOutflow(total);
 
         // Reparatur: nur Ausgaben.
         if (open.Contains("Repair"))
@@ -286,10 +533,14 @@ public sealed unsafe class GilTracker : IDisposable
             return;
         }
 
-        // NPC-Händler: Kauf (Gil sinkt) oder Verkauf an den Händler (Gil steigt).
-        if (open.Contains("Shop") || open.Contains("InclusionShop"))
+        // A currently open market board takes precedence over a shop that just closed.
+        var marketVisible = visibleNow.Contains("ItemSearch") || visibleNow.Contains("ItemSearchResult");
+        var shopVisible = visibleNow.Contains("Shop") || visibleNow.Contains("InclusionShop");
+        if (shopVisible || ((delta > 0 || !marketVisible) &&
+            (open.Contains("Shop") || open.Contains("InclusionShop"))))
         {
             if (!config.TrackNpcShop) return;
+            if (delta > 0 && ConsumeDirectSaleCredit(key, total, now)) return;
 
             uint itemId = 0;
             var name = "";
@@ -308,38 +559,62 @@ public sealed unsafe class GilTracker : IDisposable
                 }
             }
 
-            ledger.AddEntry(new LedgerEntry
+            var entry = new LedgerEntry
             {
                 Kind = delta < 0 ? EntryKind.Purchase : EntryKind.Sale,
+                TimeUtc = now,
                 ItemId = itemId,
                 ItemName = name,
                 Quantity = Math.Max(1, qty),
                 TotalGil = total,
                 Character = key,
                 Source = EntrySources.Npc,
-            });
+            };
+            purchases.Observe(entry, fromLog: false);
             return;
         }
 
         // Marktbrett-Kauf: Gil sinkt, während die Marktbrett-Suche offen ist.
-        if (delta < 0 && (open.Contains("ItemSearch") || open.Contains("ItemSearchResult")))
+        if (delta < 0 && (marketVisible || open.Contains("ItemSearch") || open.Contains("ItemSearchResult")))
         {
             if (config.TrackMarketBuys)
             {
-                ledger.AddEntry(new LedgerEntry
+                purchases.Observe(new LedgerEntry
                 {
                     Kind = EntryKind.Purchase,
+                    TimeUtc = now,
                     Quantity = 1,
                     TotalGil = total,
                     Character = key,
                     Source = EntrySources.Market,
-                });
+                }, fromLog: false);
             }
             return;
         }
 
         // Retainer-Gil-Fenster und FC-Kasse: reine Umbuchungen, keine Einnahme/Ausgabe.
         if (open.Contains("Bank") || open.Contains("FreeCompanyChest")) return;
+
+        if (delta < 0 && pendingTeleport is { } teleport && teleport.Character == key && now < teleport.Until)
+        {
+            pendingTeleport = null;
+            teleportCastCharged = objectTable.LocalPlayer is { } player && IsTeleportCast(player);
+            if (config.TrackOtherGil)
+            {
+                SaveTeleportExpense();
+                var expense = new LedgerEntry
+                {
+                    Kind = EntryKind.Purchase,
+                    TimeUtc = now,
+                    ItemName = SpecialItems.Teleport,
+                    TotalGil = total,
+                    Character = key,
+                    Source = EntrySources.Teleport,
+                };
+                pendingTeleportExpense = (expense, now + TeleportPaymentWindow, false);
+            }
+            return;
+        }
 
         // Alles andere (Quests, Post, Handel, Gegenstände …): kurz warten, ob eine Retainer-Bewegung dazu passt, dann als "Sonstiges" erfassen.
         if (config.TrackOtherGil)
@@ -348,22 +623,28 @@ public sealed unsafe class GilTracker : IDisposable
 
     private void ProcessPendingOther(DateTime now)
     {
-        if (pendingOther.Count == 0) return;
         retainerMoves.RemoveAll(m => (now - m.At).TotalSeconds > 30);
+        retainerWithdrawals.RemoveAll(m => (now - m.At).TotalSeconds > 6);
 
-        for (var i = pendingOther.Count - 1; i >= 0; i--)
+        for (var i = 0; i < pendingOther.Count;)
         {
             var p = pendingOther[i];
-            if ((now - p.At).TotalSeconds < 2.2) continue;
+            if ((now - p.At).TotalSeconds < 2.2) break;
             pendingOther.RemoveAt(i);
 
+            var withdrawal = p.Delta > 0 && ConsumeRetainerWithdrawal(p.Key, p.Delta, p.At);
             // Passende Gegenbewegung beim Retainer (Ein-/Auszahlung) = Umbuchung.
-            var idx = retainerMoves.FindIndex(m => m.Signed == -p.Delta && Math.Abs((m.At - p.At).TotalSeconds) <= 6);
+            var idx = retainerMoves.FindIndex(m => m.Character == p.Key && m.Signed == -p.Delta &&
+                Math.Abs((m.At - p.At).TotalSeconds) <= 6);
             if (idx >= 0)
             {
                 retainerMoves.RemoveAt(idx);
                 continue;
             }
+
+            if (withdrawal) continue;
+            if (p.Delta > 0 && ConsumeDirectSaleCredit(p.Key, p.Delta, p.At)) continue;
+            if (!config.TrackOtherGil) continue;
 
             ledger.AddEntry(new LedgerEntry
             {
@@ -376,6 +657,37 @@ public sealed unsafe class GilTracker : IDisposable
                 Note = NoteFor(p),
             });
         }
+        directSaleCredits.RemoveAll(c => (now - c.At).TotalSeconds > 6);
+    }
+
+    private bool ConsumeRetainerWithdrawal(string character, long amount, DateTime at)
+    {
+        var index = retainerWithdrawals.FindIndex(w => w.Character == character && amount <= w.Balance &&
+            (at - w.At).Duration() <= TimeSpan.FromMilliseconds(750));
+        if (index < 0) return false;
+        var withdrawal = retainerWithdrawals[index];
+        retainerWithdrawals.RemoveAt(index);
+        ledger.ApplyRetainerWithdrawal(withdrawal.Character, withdrawal.RetainerId, withdrawal.Balance, amount, withdrawal.At, at);
+        CaptureRetainer($"TRANSFER withdrawal gil={amount}");
+        return true;
+    }
+
+    private bool ConsumeDirectSaleCredit(string character, long gil, DateTime at)
+    {
+        var candidates = directSaleCredits.Where(c => c.Character == character &&
+            (at - c.At).Duration() <= TimeSpan.FromMilliseconds(750)).ToList();
+        for (var start = 0; start < candidates.Count; start++)
+        {
+            long total = 0;
+            for (var end = start; end < candidates.Count && total < gil; end++)
+            {
+                total += candidates[end].Gil;
+                if (total != gil) continue;
+                for (var index = start; index <= end; index++) directSaleCredits.Remove(candidates[index]);
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>Beschriftung: die passende Systemmeldung (z. B. Pflichtinstanz-Belohnung), sonst die offenen Fenster.</summary>
@@ -456,81 +768,40 @@ public sealed unsafe class GilTracker : IDisposable
         return true;
     }
 
-    /// <summary>
-    /// Steigt der Gil-Stand eines Retainers gegenüber dem zuletzt bekannten Wert, hat er etwas verkauft.
-    /// Einzahlungen werden ausgeschlossen (Gil-Fenster des Retainers offen oder passende Ausgabe des Charakters kurz vorher).
-    /// Der erste bekannte Stand eines Retainers ist nur der Ausgangswert.
-    /// </summary>
-    private void CheckRetainerIncome(string key, Dictionary<string, long> current)
+    internal void ObserveRetainerList(ulong character)
     {
-        var previous = ledger.GetRetainerSnapshot(key);
-        if (previous == null) return;
-
+        var key = CurrentKey();
+        var manager = RetainerManager.Instance();
+        if (key == null || manager == null || !manager->IsReady || HasSelectedRetainer()) return;
         var now = DateTime.UtcNow;
-        var bank = IsAddonVisible("Bank") || OpenAddons(now).Contains("Bank");
-        foreach (var kv in current)
+        if (character == 0) return;
+        var count = manager->GetRetainerCount();
+        for (uint i = 0; i < count; i++)
         {
-            if (!previous.TryGetValue(kv.Key, out var before) || kv.Value == before) continue;
-
-            var delta = kv.Value - before;
-
-            // Auszahlung: der Charakter bekommt kurz danach denselben Betrag (wird dort als Umbuchung erkannt).
-            if (delta < 0)
-            {
-                retainerMoves.Add((delta, now));
-                continue;
-            }
-
-            // Einzahlung (Gil-Fenster offen oder passende Ausgabe des Charakters kurz vorher): keine Einnahme.
-            if (bank || TakeMatchingOutflow(delta))
-            {
-                retainerMoves.Add((delta, now));
-                continue;
-            }
-
-            if (!config.TrackRetainerSales) continue;
-
-            ledger.AddEntry(new LedgerEntry
-            {
-                Kind = EntryKind.Sale,
-                ItemName = SpecialItems.Retainer(kv.Key),
-                Retainer = kv.Key,
-                Quantity = 1,
-                TotalGil = delta,
-                Character = key,
-                Source = EntrySources.Retainer,
-            });
+            var retainer = manager->GetRetainerBySortedIndex(i);
+            if (retainer == null || retainer->RetainerId == 0 || string.IsNullOrEmpty(retainer->NameString)) continue;
+            var sample = new RetainerMarketSnapshot(character, retainer->RetainerId, key, retainer->NameString,
+                "", now, retainer->Gil, []);
+            ObserveRetainerBalance(sample, fromBellList: true);
         }
     }
 
     // ---------- Retainer ----------
 
-    /// <summary>
-    /// Retainer-Gil ist nur aktuell, wenn das Spiel die Retainer-Liste geladen hat (z. B. nach Öffnen der Rufglocke).
-    /// Sind keine gültigen Retainer geladen, wird der zuletzt bekannte Wert verwendet.
-    /// </summary>
-    private long ReadRetainers(string key)
+    internal void ObserveActiveRetainer(RetainerMarketSnapshot snapshot)
+        => ObserveRetainerBalance(snapshot, fromBellList: false);
+
+    private void ObserveRetainerBalance(RetainerMarketSnapshot snapshot, bool fromBellList)
     {
-        var rm = RetainerManager.Instance();
-        if (rm != null)
-        {
-            var count = rm->GetRetainerCount();
-            var dict = new Dictionary<string, long>();
-            for (uint i = 0; i < count; i++)
-            {
-                var r = rm->GetRetainerBySortedIndex(i);
-                if (r == null || r->RetainerId == 0) continue;
-                var name = r->NameString;
-                if (string.IsNullOrEmpty(name)) continue;
-                dict[name] = r->Gil;
-            }
-            if (dict.Count > 0)
-            {
-                CheckRetainerIncome(key, dict);
-                ledger.SetRetainers(key, dict);
-            }
-        }
-        return ledger.RetainerTotal(key);
+        var previous = ledger.ActiveRetainerGil(snapshot.Character, snapshot.RetainerId);
+        var bank = !fromBellList && (IsAddonVisible("Bank") || OpenAddons(snapshot.TimeUtc).Contains("Bank"));
+        var delta = previous is long before ? snapshot.Gil - before : 0;
+        var deposit = delta > 0 && (bank || TakeMatchingOutflow(delta));
+        if (!ledger.ObserveRetainerBalance(snapshot, config.TrackRetainerSales, bank || deposit, fromBellList)) return;
+        CaptureRetainer($"BALANCE source={(fromBellList ? "bell" : "active")} retainer={snapshot.Retainer} " +
+            $"before={previous?.ToString() ?? "unknown"} after={snapshot.Gil} bank={bank}");
+        if (delta < 0 || deposit)
+            retainerMoves.Add((snapshot.Character, delta, snapshot.TimeUtc));
     }
 
     // ---------- Gehilfen-Angebote ----------
@@ -542,264 +813,12 @@ public sealed unsafe class GilTracker : IDisposable
         return hw?.Name.ToString();
     }
 
-    /// <summary>
-    /// Liest die Marktbrett-Angebote des gerufenen Gehilfen. Beim ersten stabilen Auslesen nach dem Rufen wird mit der
-    /// beim letzten Besuch gespeicherten Liste verglichen: was fehlt, wurde verkauft (was du später selbst entfernst,
-    /// wird nur als neue Liste gespeichert).
-    /// </summary>
-    private void CheckRetainerListings()
-    {
-        var key = CharacterKey ?? CurrentKey();
-        if (key == null) return;
-
-        var rm = RetainerManager.Instance();
-        if (rm == null) return;
-
-        var active = rm->GetActiveRetainer();
-        if (active == null || active->RetainerId == 0)
-        {
-            activeRetainer = null;
-            listingSig = "";
-            listingStable = 0;
-            listingDiffDone = false;
-            return;
-        }
-
-        var name = active->NameString;
-        if (string.IsNullOrEmpty(name)) return;
-        if (name != activeRetainer)
-        {
-            activeRetainer = name;
-            listingSig = "";
-            listingStable = 0;
-            listingDiffDone = false;
-        }
-
-        var im = InventoryManager.Instance();
-        if (im == null) return;
-        var cont = im->GetInventoryContainer(InventoryType.RetainerMarket);
-        if (cont == null) return;
-
-        var map = new Dictionary<(uint Id, bool Hq), int>();
-        for (var i = 0; i < cont->Size; i++)
-        {
-            var it = cont->GetInventorySlot(i);
-            if (it == null || it->ItemId == 0) continue;
-            var hq = it->Flags.HasFlag(InventoryItem.ItemFlags.HighQuality);
-            var k = (it->ItemId, hq);
-            map.TryGetValue(k, out var q);
-            map[k] = q + (int)it->Quantity;
-        }
-
-        var items = map.OrderBy(kv => kv.Key.Id).ThenBy(kv => kv.Key.Hq)
-                       .Select(kv => new ListedItem { ItemId = kv.Key.Id, Hq = kv.Key.Hq, Qty = kv.Value })
-                       .ToList();
-        var sig = string.Join(";", items.Select(x => $"{x.ItemId}/{(x.Hq ? 1 : 0)}/{x.Qty}"));
-
-        // Erst auswerten, wenn der Inhalt einige Sekunden unverändert ist (die Liste wird nach dem Rufen nachgeladen).
-        if (sig != listingSig)
-        {
-            listingSig = sig;
-            listingStable = 1;
-            return;
-        }
-        listingStable++;
-        if (listingStable < 3) return;
-
-        // Eine leere Liste zählt nur, wenn das Angebotsfenster des Gehilfen offen war.
-        if (items.Count == 0 && !IsAddonVisible("RetainerSellList")) return;
-
-        var saved = ledger.GetListing(key, name);
-        if (!listingDiffDone)
-        {
-            listingDiffDone = true;
-            if (saved != null)
-            {
-                var sold = new List<ListedItem>();
-                foreach (var s in saved.Items)
-                {
-                    var cur = items.FirstOrDefault(x => x.ItemId == s.ItemId && x.Hq == s.Hq)?.Qty ?? 0;
-                    if (cur < s.Qty) sold.Add(new ListedItem { ItemId = s.ItemId, Hq = s.Hq, Qty = s.Qty - cur });
-                }
-                // Nur vormerken: ob es wirklich Verkäufe waren, entscheidet ProcessPendingSales daran, ob der Gehilfe
-                // Gil eingenommen hat (offener Sammelbetrag). Ohne Gil-Anstieg bleibt es bei der neuen Liste.
-                if (sold.Count > 0 && config.TrackRetainerSales)
-                    pendingSales.Add(new PendingSale { Character = key, Retainer = name, Sold = sold, At = DateTime.UtcNow });
-            }
-        }
-
-        var same = saved != null && saved.Items.Count == items.Count &&
-                   saved.Items.Zip(items, (a, b) => a.ItemId == b.ItemId && a.Hq == b.Hq && a.Qty == b.Qty).All(x => x);
-        if (!same) ledger.SetListing(key, name, items);
-    }
-
-    /// <summary>
-    /// Ordnet erkannte Verkäufe den Einnahmen des Gehilfen zu: der Sammelbetrag ("noch nicht aufgeschlüsselt") wird durch
-    /// Einträge je Item ersetzt.
-    ///  - Genau ein Item fehlt: der gesamte Betrag gehört diesem Item, keine Schätzung.
-    ///  - Mehrere Items: Aufteilung nach üblichem Verkaufspreis (Universalis-Verlauf, sonst Durchschnitt/Minimum der Heimatwelt),
-    ///    als "geschätzt" markiert. Passt der Betrag nur zu einem Teil der Items, gelten die übrigen als selbst entfernt.
-    ///  - Ohne passenden Sammelbetrag wird der Diff nach SaleGrace verworfen.
-    /// Ersetzte Sammelbeträge gibt es danach nicht mehr, sie können also nicht doppelt gebucht werden.
-    /// </summary>
-    private void ProcessPendingSales(DateTime now)
-    {
-        for (var n = pendingSales.Count - 1; n >= 0; n--)
-        {
-            var ps = pendingSales[n];
-            var lumps = ledger.FindRetainerLumps(ps.Character, ps.Retainer);
-            if (lumps.Count == 0)
-            {
-                if (now - ps.At > SaleGrace) pendingSales.RemoveAt(n);
-                continue;
-            }
-
-            var net = lumps.Sum(l => l.TotalGil);
-            var when = lumps.Max(l => l.TimeUtc);
-            var sold = ps.Sold;
-            var estimated = false;
-
-            if (sold.Count > 1)
-            {
-                // Preise nur bei mehreren Items und nur im Hintergrund laden (Verlauf, sonst aggregated).
-                var world = HomeWorldName();
-                double[] prices;
-                if (world == null)
-                {
-                    prices = new double[sold.Count];
-                }
-                else
-                {
-                    ps.PriceTask ??= Task.Run(() => SalePricing.LoadAsync(market, world, ps.Sold));
-                    if (!ps.PriceTask.IsCompleted && (now - ps.At).TotalSeconds < 25) continue;
-                    prices = ps.PriceTask.IsCompletedSuccessfully ? ps.PriceTask.Result : new double[sold.Count];
-                }
-
-                estimated = true;
-                var keep = ChooseSoldSubset(sold, prices, net);
-                if (keep.Count < sold.Count) sold = keep.Select(i => ps.Sold[i]).ToList();
-                var weights = BuildWeights(sold, keep.Count < ps.Sold.Count ? keep.Select(i => prices[i]).ToArray() : prices);
-                ps.Sold = sold;
-                ps.Weights = weights;
-            }
-
-            var shares = sold.Count == 1
-                ? new[] { net }                       // ein Item: kein Schätzen, der ganze Betrag gehört ihm
-                : Allocate(net, ps.Weights ?? sold.Select(s => (double)s.Qty).ToArray());
-
-            var sheet = data.GetExcelSheet<Item>();
-            var adds = new List<LedgerEntry>();
-            for (var i = 0; i < sold.Count; i++)
-            {
-                var s = sold[i];
-                var itemName = sheet != null && sheet.TryGetRow(s.ItemId, out var row) ? row.Name.ToString() : "";
-                adds.Add(new LedgerEntry
-                {
-                    Kind = EntryKind.Sale,
-                    ItemId = s.ItemId,
-                    ItemName = itemName,
-                    IsHq = s.Hq,
-                    Quantity = Math.Max(1, s.Qty),
-                    TotalGil = shares[i],
-                    Character = ps.Character,
-                    Source = EntrySources.Retainer,
-                    Retainer = ps.Retainer,
-                    TimeUtc = when,
-                    Note = estimated ? L.T("note.estimated") : "",
-                });
-            }
-
-            // Erhöht die Revision: Verkäufe- und Items-Ansicht rechnen danach sofort neu.
-            // false = die Sammelbeträge waren schon ersetzt (anderer Verkauf desselben Gehilfen): nichts doppelt buchen.
-            ledger.ReplaceEntries(lumps, adds);
-            pendingSales.RemoveAt(n);
-        }
-    }
-
-    /// <summary>Gewicht je Item = Menge × Preis; Items ohne Preis bekommen den Durchschnitt der bekannten (oder nur die Menge).</summary>
-    private static double[] BuildWeights(List<ListedItem> sold, double[] prices)
-    {
-        var known = prices.Where(p => p > 0).ToList();
-        var fallback = known.Count > 0 ? known.Average() : 1d;
-        return sold.Select((s, i) => Math.Max(1, s.Qty) * (prices[i] > 0 ? prices[i] : fallback)).ToArray();
-    }
-
-    /// <summary>
-    /// Passt der Sammelbetrag deutlich schlechter zur Summe aller Items als zu einem Teil davon, wurde der Rest vermutlich
-    /// selbst vom Markt genommen. Nur mit bekannten Preisen und höchstens 10 Items; sonst gelten alle als verkauft.
-    /// Die Preise sind Brutto (5 % Marktsteuer werden abgezogen).
-    /// </summary>
-    private static List<int> ChooseSoldSubset(List<ListedItem> sold, double[] prices, long net)
-    {
-        var all = Enumerable.Range(0, sold.Count).ToList();
-        if (sold.Count > 10 || net <= 0 || prices.Any(p => p <= 0)) return all;
-
-        double Expected(int mask)
-        {
-            double sum = 0;
-            for (var i = 0; i < sold.Count; i++)
-                if ((mask & (1 << i)) != 0) sum += Math.Max(1, sold[i].Qty) * prices[i] * 0.95;
-            return sum;
-        }
-        double Err(int mask) => Math.Abs(Expected(mask) - net) / net;
-
-        var full = (1 << sold.Count) - 1;
-        if (Err(full) <= 0.35) return all;
-
-        var best = full;
-        var bestErr = Err(full);
-        for (var mask = 1; mask < full; mask++)
-        {
-            var e = Err(mask);
-            if (e < bestErr - 1e-9) { best = mask; bestErr = e; }
-        }
-        // Nur eine Teilmenge wählen, wenn sie klar plausibel ist.
-        if (best == full || bestErr > 0.25) return all;
-        return all.Where(i => (best & (1 << i)) != 0).ToList();
-    }
-
-    /// <summary>
-    /// Verteilt den Betrag nach Gewichten auf ganze Gil (größter Rest). Ist genug da, bekommt jedes Item mindestens 1 Gil.
-    /// </summary>
-    private static long[] Allocate(long net, double[] weights)
-    {
-        var n = weights.Length;
-        var result = new long[n];
-        var sum = weights.Sum();
-        if (n == 0) return result;
-        if (sum <= 0) { weights = Enumerable.Repeat(1d, n).ToArray(); sum = n; }
-
-        var rest = new double[n];
-        long used = 0;
-        for (var i = 0; i < n; i++)
-        {
-            var exact = net * weights[i] / sum;
-            result[i] = (long)Math.Floor(exact);
-            rest[i] = exact - result[i];
-            used += result[i];
-        }
-        for (var left = net - used; left > 0; left--)
-        {
-            var k = Array.IndexOf(rest, rest.Max());
-            result[k]++;
-            rest[k] = -1;
-        }
-
-        if (net >= n)
-        {
-            for (var i = 0; i < n; i++)
-            {
-                if (result[i] > 0) continue;
-                var donor = Array.IndexOf(result, result.Max());
-                result[donor]--;
-                result[i] = 1;
-            }
-        }
-        return result;
-    }
-
     public void Dispose()
     {
         framework.Update -= OnUpdate;
+        chat.LogMessage -= ObserveTransactionLog;
+        chat.LogMessage -= CapturePurchaseLog;
+        purchases.Flush(DateTime.UtcNow, force: true);
+        SaveTeleportExpense();
     }
 }

@@ -28,6 +28,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ItemTooltip itemTooltip;
     private readonly WindowSystem windows = new("GilBanking");
     private readonly MainWindow mainWindow;
+    private readonly RetainerMarketReader retainerMarketReader;
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -35,6 +36,11 @@ public sealed class Plugin : IDalamudPlugin
         IChatGui chatGui,
         IFramework framework,
         IObjectTable objectTable,
+        ICondition condition,
+        IClientState clientState,
+        IPlayerState playerState,
+        IAddonLifecycle addonLifecycle,
+        IGameInteropProvider interop,
         IDataManager dataManager,
         IGameGui gameGui,
         IPluginLog log)
@@ -76,8 +82,12 @@ public sealed class Plugin : IDalamudPlugin
         localMarket = new LocalMarket(cfgDir, config);
         market = new UniversalisClient(prices);
         marketReader = new MarketReader(framework, gameGui, objectTable, config, localMarket);
-        tracker = new GilTracker(framework, objectTable, gameGui, dataManager, ledger, config, market);
-        chatTracker = new ChatTracker(chatGui, dataManager, ledger, config, () => tracker.CharacterKey);
+        tracker = new GilTracker(framework, chatGui, objectTable, condition, clientState, gameGui, dataManager, ledger, config);
+        chatTracker = new ChatTracker(chatGui, dataManager, ledger, config, tracker.CurrentKey);
+        chatTracker.SaleNoticeObserved += tracker.CaptureRetainer;
+        chatTracker.BuybackObserved += tracker.ObserveBuybackNotice;
+        retainerMarketReader = new RetainerMarketReader(framework, addonLifecycle, interop, playerState, objectTable,
+            tracker, ledger, config);
 
         itemTooltip = new ItemTooltip(gameGui, objectTable, dataManager, market, ledger, config, localMarket);
 
@@ -132,6 +142,9 @@ public sealed class Plugin : IDalamudPlugin
         // Erst die Verbraucher, zuletzt der Universalis-Client (Hintergrundaufgaben dürfen nicht auf einen
         // schon entladenen Client treffen).
         marketReader.Dispose();
+        retainerMarketReader.Dispose();
+        chatTracker.SaleNoticeObserved -= tracker.CaptureRetainer;
+        chatTracker.BuybackObserved -= tracker.ObserveBuybackNotice;
         chatTracker.Dispose();
         tracker.Dispose();
         deals.Dispose();

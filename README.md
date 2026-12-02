@@ -11,11 +11,13 @@ Languages: English, Deutsch, Français (automatic from Dalamud's language, chang
 - **Sales:** searchable table of all sales/purchases, manual entries
 - **Items:** per-item statistics (revenue, quantity, average prices, profit)
 - **Retainers:** one card per retainer with gil, income in the chosen period and last income.
-  Retainer sales are detected from the retainer's gil increasing. The items are found by comparing the retainer's
-  market listings with the list saved at the last visit (read-only): what is missing was sold, the price is estimated
-  from the gil received (split by market price when several items sold). Works for sales while you were offline.
-- **Universalis access:** one shared, throttled client for tooltip, deals and retainer estimates (max. 2 requests at a time,
-  pause after HTTP 429). Home-world prices use the light `aggregated` endpoint, sale history is only fetched on demand.
+  Sale notices supply item names, quantities, and reported prices. When a recent balance increase matches the
+  notices, the ledger counts the net payout once. Balance increases with no matching notices stay unitemized.
+- **Retainer Market:** active listings and sale history in one tab. Select a retainer at the summoning bell
+  to scan its listings; if the inventory is not ready, open the sell list. The first complete scan sets a baseline.
+  Later scans can identify offline sales from missing listings and a uniquely matching net payout.
+- **Universalis access:** one shared, throttled client for tooltips and deals (max. 2 requests at a time,
+  pause after HTTP 429). Home-world prices use the light `aggregated` endpoint.
 - **Deals:** finds items that are cheaper on another world than on your home world (Universalis), with profit
   after 5 % tax, margin and sales per day. Manual reload with a cooldown, only a few requests per scan.
 - **Watchlist (in the Deals tab):** search items by name, set a wish price and quality; every reload checks the cheapest
@@ -25,9 +27,11 @@ Languages: English, Deutsch, Français (automatic from Dalamud's language, chang
 - **Own market board reading (Alpha, off by default):** while you browse a market board search, the visible price list is read
   (read-only, nothing clicked or uploaded) and the lowest price is stored with a time stamp. The tooltip shows whether your own
   observation is newer than Universalis. Storage folder selectable. Tip: also run the official Universalis plugin.
-- **NPC shops, market board purchases:** purchases/sales at NPC vendors and market board purchases are detected
-  from gil changes while the matching window is open (read-only).
-- **Expenses & other:** repairs plus every other gil change (quests, mail, trades, items …) in its own tab.
+- **NPC shops and market board purchases:** game logs identify the items and quantities. NPC logs also provide
+  the total; market board totals come from gil deductions. When individual prices can't be matched, the market
+  purchases share one total, with the items shown in the row's tooltip. NPC sales still use gil changes and chat.
+- **Expenses & other:** repairs, paid teleports, and other gil changes (quests, mail, trades, items …).
+  Teleport tracking works without the Teleport window and records the gil actually deducted.
   Moves to/from retainers are recognised and ignored. Other gil is not part of revenue/profit.
 - **Today:** the daily gil change survives relogs (it only resets on a new day).
 - **Market price tooltip:** hovering an item shows prices from [Universalis](https://universalis.app)

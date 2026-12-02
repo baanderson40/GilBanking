@@ -65,12 +65,9 @@ public sealed class AggItem
     public bool Has => Nq.Has || Hq.Has;
 }
 
-/// <summary>Ein Verkauf aus der Universalis-Verlaufsliste.</summary>
-public readonly record struct HistorySale(bool Hq, double Price, int Qty);
-
 /// <summary>
-/// Der gemeinsame Zugriff auf die öffentliche Universalis-API (https://universalis.app) für Tooltip, Schnäppchen-Suche
-/// und Gehilfen-Schätzung. Alles läuft im Hintergrund mit Cache; der Spiel-Thread wird nie blockiert.
+/// Der gemeinsame Zugriff auf die öffentliche Universalis-API (https://universalis.app) für Tooltip und Schnäppchen-Suche.
+/// Alles läuft im Hintergrund mit Cache; der Spiel-Thread wird nie blockiert.
 ///
 /// Gemeinsame Drosselung: höchstens 2 Anfragen gleichzeitig, danach je 150 ms Pause (ca. 13 Anfragen/s bei einer
 /// Obergrenze von etwa 25/s). Bei HTTP 429 wird für die Dauer von Retry-After (mindestens 30 s) gar nicht mehr gefragt.
@@ -80,7 +77,6 @@ public sealed class UniversalisClient : IDisposable
 {
     private static readonly TimeSpan Ttl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan ErrorTtl = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan HistoryTtl = TimeSpan.FromMinutes(30);
 
     private static readonly HashSet<string> Regions = new(StringComparer.OrdinalIgnoreCase)
         { "Europe", "North-America", "Japan", "Oceania" };
@@ -88,7 +84,6 @@ public sealed class UniversalisClient : IDisposable
     private readonly HttpClient http;
     private readonly ConcurrentDictionary<string, MarketInfo> cache = new();
     private readonly ConcurrentDictionary<string, byte> inflight = new();
-    private readonly ConcurrentDictionary<string, (DateTime At, List<HistorySale> Sales)> history = new();
     private readonly SemaphoreSlim gate = new(2);
     private readonly CancellationTokenSource cts = new();
     private readonly PriceCache? prices;
@@ -308,71 +303,6 @@ public sealed class UniversalisClient : IDisposable
 
         // Keine brauchbare Antwort (oder "keine Daten"): mit der ausführlichen Abfrage bestätigen.
         return await Fetch(itemId, scope).ConfigureAwait(false);
-    }
-
-    // ---------- Verlauf (nur auf Anfrage) ----------
-
-    /// <summary>
-    /// Letzte Verkäufe je Item (bis 20) für eine Welt. Nur für die Aufteilung von Gehilfen-Einnahmen gedacht,
-    /// 30 Minuten gecacht, nie beim Hovern. Null bei Fehlern.
-    /// </summary>
-    public async Task<Dictionary<uint, List<HistorySale>>?> GetHistoryAsync(string scope, IReadOnlyList<uint> ids, CancellationToken ct = default)
-    {
-        var result = new Dictionary<uint, List<HistorySale>>();
-        var missing = new List<uint>();
-        foreach (var id in ids.Distinct())
-        {
-            if (history.TryGetValue($"{scope}/{id}", out var h) && DateTime.UtcNow - h.At < HistoryTtl) result[id] = h.Sales;
-            else missing.Add(id);
-        }
-        if (missing.Count == 0) return result;
-
-        try
-        {
-            var url = $"https://universalis.app/api/v2/history/{Uri.EscapeDataString(scope)}/{string.Join(",", missing.Take(100))}?entriesToReturn=20";
-            var (status, body) = await SendAsync(url, ct).ConfigureAwait(false);
-            if (status != 200 || body.Length == 0) return result.Count > 0 ? result : null;
-
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-            var parsed = new Dictionary<uint, List<HistorySale>>();
-            if (root.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Object)
-            {
-                foreach (var p in items.EnumerateObject())
-                    if (uint.TryParse(p.Name, out var id)) parsed[id] = ParseSales(p.Value);
-            }
-            else if (missing.Count == 1)
-            {
-                parsed[missing[0]] = ParseSales(root); // Einzelabruf hat eine andere Form
-            }
-
-            foreach (var kv in parsed)
-            {
-                history[$"{scope}/{kv.Key}"] = (DateTime.UtcNow, kv.Value);
-                result[kv.Key] = kv.Value;
-            }
-            return result;
-        }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested) { throw; }
-        catch { return result.Count > 0 ? result : null; }
-    }
-
-    private static List<HistorySale> ParseSales(JsonElement e)
-    {
-        var list = new List<HistorySale>();
-        if (e.TryGetProperty("entries", out var arr) && arr.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var x in arr.EnumerateArray())
-            {
-                var price = D(x, "pricePerUnit");
-                if (price <= 0) continue;
-                list.Add(new HistorySale(
-                    x.TryGetProperty("hq", out var hq) && hq.ValueKind == JsonValueKind.True,
-                    price,
-                    Math.Max(1, (int)D(x, "quantity"))));
-            }
-        }
-        return list;
     }
 
     // ---------- Ausführliche Abfrage (mit Angeboten) ----------

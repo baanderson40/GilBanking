@@ -28,6 +28,14 @@ internal static class Ui
 
     public static string Signed(long v) => (v > 0 ? "+" : "") + Gil(v);
 
+    private const string DatePattern = "MM'/'dd'/'yy";
+
+    public static string Timestamp(DateTime utc)
+    {
+        var local = utc.ToLocalTime();
+        return $"{local.ToString(DatePattern, CultureInfo.InvariantCulture)} {local.ToString("t", L.Culture)}";
+    }
+
     public static Vector4 SignColor(long v) => v > 0 ? Good : v < 0 ? Bad : Dim;
 
     public static string Abbrev(double v)
@@ -41,21 +49,43 @@ internal static class Ui
 
     // ---------- Karten ----------
 
-    public static void Card(string title, string value, Vector4 valueColor, float width, Vector4? accent = null, string? sub = null)
+    public static bool Card(string title, string value, Vector4 valueColor, float width, Vector4? accent = null,
+        string? sub = null, string? buttonId = null, bool selected = false, string? hint = null)
     {
         var s = ImGuiHelpers.GlobalScale;
         var dl = ImGui.GetWindowDrawList();
         var p = ImGui.GetCursorScreenPos();
         var size = new Vector2(width, 76 * s);
+        var clicked = false;
+        if (buttonId == null) ImGui.Dummy(size);
+        else clicked = ImGui.InvisibleButton(buttonId, size);
+        var hovered = ImGui.IsItemHovered();
+        var stripe = accent ?? Accent;
+        var background = selected ? Vector4.Lerp(CardBg, stripe, 0.22f)
+            : hovered && buttonId != null ? Vector4.Lerp(CardBg, stripe, 0.09f) : CardBg;
 
-        dl.AddRectFilled(p, p + size, U(CardBg), 8 * s);
-        dl.AddRectFilled(p, new Vector2(p.X + 4 * s, p.Y + size.Y), U(accent ?? Accent), 8 * s, ImDrawFlags.RoundCornersLeft);
+        dl.AddRectFilled(p, p + size, U(background), 8 * s);
+        dl.AddRectFilled(p, new Vector2(p.X + 4 * s, p.Y + size.Y), U(stripe), 8 * s, ImDrawFlags.RoundCornersLeft);
+        dl.PushClipRect(p, p + size - new Vector2(8 * s, 0), true);
         dl.AddText(p + new Vector2(14 * s, 8 * s), U(Dim), title);
         dl.AddText(ImGui.GetFont(), ImGui.GetFontSize() * 1.45f, p + new Vector2(14 * s, 26 * s), U(valueColor), value);
         if (sub != null)
             dl.AddText(p + new Vector2(14 * s, 54 * s), U(Dim), sub);
+        dl.PopClipRect();
 
-        ImGui.Dummy(size);
+        if (hovered)
+        {
+            if (buttonId != null) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+            var clipped = Math.Max(ImGui.CalcTextSize(title).X, ImGui.CalcTextSize(value).X * 1.45f) > width - 22 * s ||
+                (sub != null && ImGui.CalcTextSize(sub).X > width - 22 * s);
+            if (clipped)
+            {
+                var fullText = sub == null ? $"{title}\n{value}" : $"{title}\n{value}\n{sub}";
+                ImGui.SetTooltip(hint == null ? fullText : $"{fullText}\n{hint}");
+            }
+            else if (hint != null) ImGui.SetTooltip(hint);
+        }
+        return clicked;
     }
 
     // ---------- Retainer-Karte ----------
@@ -130,8 +160,8 @@ internal static class Ui
             dl.AddText(new Vector2(p0.X + 8 * s, y - 7 * s), U(Dim), Abbrev(v));
         }
 
-        var leftLabel = t0.ToLocalTime().ToString("g", CultureInfo.CurrentCulture);
-        var rightLabel = t1.ToLocalTime().ToString("g", CultureInfo.CurrentCulture);
+        var leftLabel = Timestamp(t0);
+        var rightLabel = Timestamp(t1);
         dl.AddText(new Vector2(plot0.X, plot1.Y + 6 * s), U(Dim), leftLabel);
         dl.AddText(new Vector2(plot1.X - ImGui.CalcTextSize(rightLabel).X, plot1.Y + 6 * s), U(Dim), rightLabel);
 
@@ -160,14 +190,19 @@ internal static class Ui
 
             dl.AddLine(new Vector2(best.P.X, plot0.Y), new Vector2(best.P.X, plot1.Y), U(new Vector4(1, 1, 1, 0.25f)), 1f);
             dl.AddCircleFilled(best.P, 4 * s, U(color));
-            ImGui.SetTooltip($"{best.T.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}\n{Gil((long)best.V)} Gil");
+            ImGui.SetTooltip($"{Timestamp(best.T)}\n{Gil((long)best.V)} Gil");
         }
     }
 
-    // ---------- Balkendiagramm (Gewinn pro Tag) ----------
-
-    public static void BarChart(string id, IReadOnlyList<(DateTime Day, long Sales, long Purchases)> days, float height)
+    public static void DailyActivityChart(string id,
+        IReadOnlyList<(DateTime Day, long Sales, long Purchases, long? WalletChange)> days, float height)
     {
+        ImGui.TextColored(Bad, L.T("chart.loss"));
+        ImGui.SameLine();
+        ImGui.TextColored(Good, L.T("card.recordedProfit"));
+        ImGui.SameLine();
+        ImGui.TextColored(Gold, L.T("card.walletChange"));
+
         var s = ImGuiHelpers.GlobalScale;
         var dl = ImGui.GetWindowDrawList();
         var p0 = ImGui.GetCursorScreenPos();
@@ -176,63 +211,79 @@ internal static class Ui
         dl.AddRectFilled(p0, p0 + size, U(CardBg), 8 * s);
         ImGui.InvisibleButton(id, size);
 
-        if (days.Count == 0 || days.All(d => d.Sales == 0 && d.Purchases == 0))
+        if (days.Count == 0 || days.All(d => d.Sales == 0 && d.Purchases == 0 && !d.WalletChange.HasValue))
         {
-            dl.AddText(p0 + new Vector2(14 * s, size.Y / 2 - 8 * s), U(Dim), L.T("chart.noSales"));
+            dl.AddText(p0 + new Vector2(14 * s, size.Y / 2 - 8 * s), U(Dim), L.T("chart.noActivity"));
             return;
         }
 
         var plot0 = p0 + new Vector2(66 * s, 14 * s);
         var plot1 = p0 + size - new Vector2(16 * s, 26 * s);
 
-        var profits = days.Select(d => (double)(d.Sales - d.Purchases)).ToList();
-        var max = Math.Max(1, profits.Max());
-        var min = Math.Min(0, profits.Min());
+        var max = Math.Max(0, days.Max(d => Math.Max(d.Sales - d.Purchases, d.WalletChange ?? 0)));
+        var min = Math.Min(0, days.Min(d => Math.Min(d.Sales - d.Purchases, d.WalletChange ?? 0)));
+        if (min == max) max = 1;
         var range = max - min;
-        var zeroY = (float)(plot1.Y - (0 - min) / range * (plot1.Y - plot0.Y));
+        float Y(long value) => (float)(plot1.Y - (double)(value - min) / range * (plot1.Y - plot0.Y));
+        var zeroY = Y(0);
 
         dl.AddLine(new Vector2(plot0.X, zeroY), new Vector2(plot1.X, zeroY), U(Grid), 1f);
-        dl.AddText(new Vector2(p0.X + 8 * s, plot0.Y - 7 * s), U(Dim), Abbrev(max));
+        if (max > 0) dl.AddText(new Vector2(p0.X + 8 * s, plot0.Y - 7 * s), U(Dim), Abbrev(max));
         dl.AddText(new Vector2(p0.X + 8 * s, zeroY - 7 * s), U(Dim), "0");
         if (min < 0) dl.AddText(new Vector2(p0.X + 8 * s, plot1.Y - 7 * s), U(Dim), Abbrev(min));
 
         var slot = (plot1.X - plot0.X) / days.Count;
         var barW = slot * 0.64f;
         var mouse = ImGui.GetMousePos();
-        var hovered = -1;
+        var hovered = ImGui.IsItemHovered() && mouse.X >= plot0.X && mouse.X < plot1.X
+            ? Math.Min(days.Count - 1, (int)((mouse.X - plot0.X) / slot)) : -1;
+        var labelInterval = Math.Max(1, (int)Math.Ceiling((ImGui.CalcTextSize("00/00/00").X + 8 * s) / slot));
+
+        void DrawBar(float x, long value, Vector4 color, bool highlighted)
+        {
+            if (value == 0) return;
+            var y = Y(value);
+            var top = Math.Min(y, zeroY);
+            var bottom = Math.Max(y, zeroY);
+            color.W = highlighted ? 1f : 0.78f;
+            dl.AddRectFilled(new Vector2(x, top), new Vector2(x + barW, bottom), U(color), 2 * s);
+        }
 
         for (var i = 0; i < days.Count; i++)
         {
-            var x = plot0.X + slot * i + (slot - barW) / 2;
-            var v = profits[i];
-            var y = (float)(plot1.Y - (v - min) / range * (plot1.Y - plot0.Y));
-            var top = Math.Min(y, zeroY);
-            var bottom = Math.Max(y, zeroY);
-            if (bottom - top < 1) bottom = top + 1;
-
-            var col = v >= 0 ? Good : Bad;
-            if (ImGui.IsItemHovered() && mouse.X >= x - 2 && mouse.X <= x + barW + 2)
+            var day = days[i];
+            var x = plot0.X + slot * (i + 0.5f);
+            var profit = day.Sales - day.Purchases;
+            DrawBar(x - barW / 2, profit, profit < 0 ? Bad : Good, hovered == i);
+            if (i % labelInterval == 0)
             {
-                hovered = i;
-                col = new Vector4(col.X, col.Y, col.Z, 1f);
+                var label = day.Day.ToString(DatePattern, CultureInfo.InvariantCulture);
+                dl.AddText(new Vector2(x - ImGui.CalcTextSize(label).X / 2, plot1.Y + 6 * s), U(Dim), label);
             }
-            else col = new Vector4(col.X, col.Y, col.Z, 0.78f);
+        }
 
-            dl.AddRectFilled(new Vector2(x, top), new Vector2(x + barW, bottom), U(col), 3 * s);
-
-            if (days.Count <= 16 || i % 2 == 0)
+        Vector2? previous = null;
+        for (var i = 0; i < days.Count; i++)
+        {
+            if (days[i].WalletChange is not long change)
             {
-                var label = days[i].Day.ToString("dd.MM", CultureInfo.CurrentCulture);
-                dl.AddText(new Vector2(x + barW / 2 - ImGui.CalcTextSize(label).X / 2, plot1.Y + 6 * s), U(Dim), label);
+                previous = null;
+                continue;
             }
+
+            var point = new Vector2(plot0.X + slot * (i + 0.5f), Y(change));
+            if (previous is { } last) dl.AddLine(last, point, U(Gold), 2 * s);
+            dl.AddCircleFilled(point, (hovered == i ? 4 : 2.5f) * s, U(Gold));
+            previous = point;
         }
 
         if (hovered >= 0)
         {
             var d = days[hovered];
             ImGui.SetTooltip(L.F("bar.tip",
-                d.Day.ToString("dddd, dd.MM.", CultureInfo.CurrentCulture),
-                Gil(d.Sales), Gil(d.Purchases), Signed(d.Sales - d.Purchases)));
+                $"{d.Day.ToString("dddd", L.Culture)}, {d.Day.ToString(DatePattern, CultureInfo.InvariantCulture)}",
+                Gil(d.Sales), Gil(d.Purchases), Signed(d.Sales - d.Purchases),
+                d.WalletChange is long change ? Signed(change) : L.T("chart.noWallet")));
         }
     }
 }

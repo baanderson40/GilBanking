@@ -20,14 +20,11 @@ public sealed class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 2;
 
-    /// <summary>Verkäufe/Einkäufe aus Systemnachrichten im Chat erkennen.</summary>
+    /// <summary>Verkäufe aus Systemnachrichten im Chat erkennen.</summary>
     public bool TrackChatSales { get; set; } = true;
 
     /// <summary>Schlüsselwörter (mit ; getrennt), die eine Nachricht als Verkauf markieren.</summary>
     public string SaleKeywords { get; set; } = "sold;verkauft;vendu;売却";
-
-    /// <summary>Schlüsselwörter (mit ; getrennt), die eine Nachricht als Einkauf markieren.</summary>
-    public string PurchaseKeywords { get; set; } = "purchase;bought;gekauft;acheté;購入";
 
     /// <summary>Käufe und Verkäufe beim NPC-Händler (Gil-Änderung bei offenem Händlerfenster) erfassen.</summary>
     public bool TrackNpcShop { get; set; } = true;

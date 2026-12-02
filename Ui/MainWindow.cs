@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Windowing;
 
@@ -20,7 +21,17 @@ public sealed class MainWindow : Window
 
     private string search = "";
     private int kindFilter;
-    private int itemSort;
+    private string? salesSource;
+    private EntryKind? itemType;
+    private int itemQuality;
+    private string itemSearch = "";
+    private int expenseType;
+    private string expenseSearch = "";
+    private Guid? expenseDetailsId;
+    private string expenseDetailsDraft = "";
+    private bool expenseDetailsSaveFailed;
+    private string? retainerWorld;
+    private (string Character, string Retainer)? retainerFilter;
 
     private int manKind;
     private string manName = "";
@@ -29,7 +40,6 @@ public sealed class MainWindow : Window
     private string manNote = "";
 
     private string kwSale;
-    private string kwBuy;
     private string exportInfo = "";
     private bool selectSettings;
 
@@ -46,7 +56,33 @@ public sealed class MainWindow : Window
     private readonly Cache<List<ItemStat>> itemsCache = new();
     private readonly Cache<List<string>> charsCache = new();
     private readonly Cache<RetainerView> retainerCache = new();
-    private readonly Cache<ExpenseView> expenseCache = new();
+    private readonly Cache<List<LedgerEntry>> expenseCache = new();
+    private readonly Cache<List<LedgerEntry>> retainerSalesCache = new();
+    private readonly Cache<List<(RetainerMarketSnapshot Scan, RetainerMarketListing Listing, string Name)>> marketListingCache = new();
+    private string marketSearch = "";
+    private string? marketWorld;
+    private (string Character, string Retainer)? marketRetainer;
+    private int marketQuality;
+    private int marketEvidence;
+    private readonly ColumnSort salesSort = new(0, descending: true);
+    private readonly ColumnSort expensesSort = new(0, descending: true);
+    private readonly ColumnSort itemsSort = new(4, descending: true);
+    private readonly ColumnSort listingsSort = new();
+    private readonly ColumnSort historySort = new(6, descending: true);
+    private readonly ColumnSort dealsSort = new();
+    private readonly ColumnSort watchSort = new();
+    private LedgerEntry? payoutToEdit;
+    private bool openPayoutEditor;
+    private bool payoutChanged;
+    private readonly List<PayoutDraft> payoutDrafts = new();
+
+    private sealed class PayoutDraft
+    {
+        public string Name = "";
+        public bool IsHq;
+        public int Quantity = 1;
+        public string Net = "";
+    }
     private readonly DealScanner deals;
     private string dealsMessage = "";
     private readonly PriceCache prices;
@@ -67,6 +103,7 @@ public sealed class MainWindow : Window
     private string localPathInfo = "";
     private bool pricePathOk = true;
     private bool localPathOk = true;
+    private string settingsSection = "section.language";
 
     public MainWindow(Ledger ledger, GilTracker tracker, ChatTracker chat, Configuration config, DealScanner deals,
                       PriceCache prices, LocalMarket local)
@@ -82,7 +119,6 @@ public sealed class MainWindow : Window
         pathPrice = config.PriceCacheDirectory;
         pathLocal = config.LocalMarketDirectory;
         kwSale = config.SaleKeywords;
-        kwBuy = config.PurchaseKeywords;
         pathData = config.DataDirectory;
         pathExport = config.ExportDirectory;
         scopeCustom = config.TooltipCustomScope;
@@ -126,17 +162,16 @@ public sealed class MainWindow : Window
     private sealed record OverviewData(
         long Gil,
         long Retainer,
+        long? WalletChange,
         Totals Totals,
-        List<(DateTime Day, long Sales, long Purchases)> Daily,
+        List<(DateTime Day, long Sales, long Purchases, long? WalletChange)> Daily,
         List<(DateTime T, double V)> Wealth);
 
     private sealed record RetainerEntry(string Character, string Name, long Gil, long Income, DateTime? Last);
 
-    private sealed record ExpenseView(
-        (long Repair, int RepairCount, long OtherOut, int OtherOutCount, long OtherIn, int OtherInCount) Sums,
-        List<LedgerEntry> Rows);
-
     private sealed record RetainerView(List<RetainerEntry> Cards, long TotalGil, long TotalIncome);
+    private sealed record SummaryCard(string Key, string Value, Vector4 Color, string? Detail = null,
+        Action? OnClick = null, bool Selected = false, string? Hint = null);
 
     private static string[] Ranges() => new[]
     {
@@ -153,14 +188,123 @@ public sealed class MainWindow : Window
         L.T("kind.sale"), L.T("kind.purchase"),
     };
 
-    private static string[] ItemSorts() => new[]
+    private sealed class ColumnSort(int column = -1, bool descending = false)
     {
-        L.T("sort.revenue"), L.T("sort.qty"), L.T("sort.avg"), L.T("sort.profit"),
-    };
+        public int Column { get; private set; } = column;
+        public bool Descending { get; private set; } = descending;
+
+        public void Select(int selected)
+        {
+            Descending = Column == selected && !Descending;
+            Column = selected;
+        }
+
+        public IEnumerable<T> Apply<T>(IEnumerable<T> rows, params Func<T, IComparable?>?[] keys)
+        {
+            if (Column < 0 || keys[Column] is not { } key) return rows;
+            return Descending ? rows.OrderByDescending(key) : rows.OrderBy(key);
+        }
+    }
 
     private string? SelectedChar() => charFilter;
 
-    private string BaseKey() => $"{ledger.Revision}|{charFilter ?? "*"}|{rangeIdx}";
+    private string BaseKey() => $"{ledger.Revision}|{charFilter ?? "*"}|{rangeIdx}|{Clock.TodayKey}|{L.Culture.Name}";
+
+    private static bool Contains(string? value, string search)
+        => (value ?? "").Contains(search, StringComparison.OrdinalIgnoreCase);
+
+    private static string WorldOf(string character)
+    {
+        var separator = character.LastIndexOf('@');
+        return separator < 0 ? "" : character[(separator + 1)..];
+    }
+
+    private static string RetainerOf(LedgerEntry entry) => entry.Retainer.Length != 0 ? entry.Retainer
+        : SpecialItems.IsRetainerLump(entry.ItemName) ? SpecialItems.RetainerNameOf(entry.ItemName) : "";
+
+    private static string[] QualityFilters() => [L.T("all"), "NQ", "HQ"];
+
+    private static bool MatchesQuality(bool? hq, int filter) => filter == 0 || hq == (filter == 2);
+
+    private static void Summary(params SummaryCard[] cards)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var gap = 10 * scale;
+        var width = ImGui.GetContentRegionAvail().X;
+        var columns = Math.Min(cards.Length, width >= (170 * scale + gap) * cards.Length - gap ? cards.Length : 2);
+        var cardWidth = (width - gap * (columns - 1)) / columns;
+        for (var i = 0; i < cards.Length; i++)
+        {
+            if (i % columns != 0) ImGui.SameLine(0, gap);
+            var card = cards[i];
+            var buttonId = card.OnClick == null ? null : $"##summary_{card.Key}";
+            if (Ui.Card(L.T(card.Key), card.Value, card.Color, cardWidth, card.Color, card.Detail,
+                buttonId, card.Selected, card.Hint))
+                card.OnClick?.Invoke();
+        }
+        ImGui.Spacing();
+    }
+
+    private const ImGuiTableFlags DataTableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY |
+        ImGuiTableFlags.Resizable | ImGuiTableFlags.Hideable | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.SizingStretchProp;
+
+    private static void FilterSearch(string id, string label, ref string value)
+    {
+        if (ImGui.IsWindowAppearing()) ImGui.SetKeyboardFocusHere();
+        ImGui.SetNextItemWidth(220 * ImGuiHelpers.GlobalScale);
+        if (ImGui.InputTextWithHint(id, L.T(label), ref value, 128, ImGuiInputTextFlags.EnterReturnsTrue))
+            ImGui.CloseCurrentPopup();
+    }
+
+    private static void FilterOptions(IReadOnlyList<string> values, ref int index)
+    {
+        for (var i = 0; i < values.Count; i++)
+        {
+            ImGui.PushID(i);
+            if (ImGui.Selectable(values[i], i == index)) index = i;
+            if (i == index && ImGui.IsWindowAppearing()) ImGui.SetItemDefaultFocus();
+            ImGui.PopID();
+        }
+    }
+
+    private static void EmptyTableRow(int column)
+    {
+        if ((ImGui.TableGetColumnFlags(column) & ImGuiTableColumnFlags.IsEnabled) == 0)
+        {
+            for (column = 0; column < ImGui.TableGetColumnCount(); column++)
+                if ((ImGui.TableGetColumnFlags(column) & ImGuiTableColumnFlags.IsEnabled) != 0) break;
+        }
+        ImGui.TableNextRow();
+        ImGui.TableSetColumnIndex(column);
+        TextDimWrapped(L.T("filter.empty"));
+    }
+
+    private static void WorldPopup(List<(string Character, string Retainer)> choices, ref string? world)
+    {
+        var worlds = choices.Select(r => WorldOf(r.Character)).Where(w => w.Length != 0).Distinct().Order().ToList();
+        if (world is { } selected && !worlds.Contains(selected)) worlds.Add(selected);
+        var worldIndex = world == null ? 0 : worlds.IndexOf(world) + 1;
+        FilterOptions([L.T("all"), .. worlds], ref worldIndex);
+        world = worldIndex == 0 ? null : worlds[worldIndex - 1];
+    }
+
+    private static void RetainerPopup(List<(string Character, string Retainer)> choices, string? world,
+        ref (string Character, string Retainer)? retainer)
+    {
+        var retainers = choices.Where(r => r.Retainer.Length != 0 &&
+            (world == null || WorldOf(r.Character) == world))
+            .Distinct().OrderBy(r => r.Retainer).ThenBy(r => r.Character).ToList();
+        if (retainer is { } selected && !retainers.Contains(selected)) retainers.Add(selected);
+        var retainerIndex = retainer.HasValue ? retainers.IndexOf(retainer.Value) + 1 : 0;
+        FilterOptions(
+            [L.T("all"), .. retainers.Select(r => $"{r.Retainer} ({r.Character})")], ref retainerIndex);
+        retainer = retainerIndex == 0 ? null : retainers[retainerIndex - 1];
+    }
+
+    private static bool MatchesRetainer(string character, string name, string? world,
+        (string Character, string Retainer)? retainer)
+        => (world == null || WorldOf(character) == world) &&
+           (!retainer.HasValue || retainer.Value == (character, name));
 
     private DateTime FromUtc() => rangeIdx switch
     {
@@ -174,11 +318,9 @@ public sealed class MainWindow : Window
     private static void StorePathRow(string id, string label, ref string input, ref string info, ref bool ok,
                                      Func<string, (bool Ok, string Error)> apply)
     {
-        var s = ImGuiHelpers.GlobalScale;
-        ImGui.SetNextItemWidth(520 * s);
+        TextDimWrapped(label);
+        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
         ImGui.InputText("##" + id, ref input, 500);
-        ImGui.SameLine();
-        ImGui.TextColored(Ui.Dim, label);
         if (ImGui.Button(L.T("paths.apply") + "##" + id + "a"))
         {
             var r = apply(input);
@@ -193,7 +335,19 @@ public sealed class MainWindow : Window
             ok = r.Ok;
             info = r.Ok ? L.T("store.applied") : r.Error;
         }
-        if (info.Length > 0) ImGui.TextColored(ok ? Ui.Good : Ui.Bad, info);
+        if (info.Length > 0)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, ok ? Ui.Good : Ui.Bad);
+            ImGui.TextWrapped(info);
+            ImGui.PopStyleColor();
+        }
+    }
+
+    private static void TextDimWrapped(string text)
+    {
+        ImGui.PushStyleColor(ImGuiCol.Text, Ui.Dim);
+        ImGui.TextWrapped(text);
+        ImGui.PopStyleColor();
     }
 
     private static bool Combo(string id, float width, IReadOnlyList<string> items, ref int idx)
@@ -228,8 +382,8 @@ public sealed class MainWindow : Window
             if (ImGui.BeginTabItem(L.T("tab.sales") + "###gl_tab_sales")) { DrawSales(); ImGui.EndTabItem(); }
             if (ImGui.BeginTabItem(L.T("tab.items") + "###gl_tab_items")) { DrawItems(); ImGui.EndTabItem(); }
             if (ImGui.BeginTabItem(L.T("tab.expenses") + "###gl_tab_expenses")) { DrawExpenses(); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem(L.T("tab.deals") + "###gl_tab_deals")) { DrawDeals(); ImGui.EndTabItem(); }
             if (ImGui.BeginTabItem(L.T("tab.retainers") + "###gl_tab_retainers")) { DrawRetainers(); ImGui.EndTabItem(); }
+            if (ImGui.BeginTabItem(L.T("tab.retainerMarket") + "###gl_tab_retainer_market")) { DrawRetainerMarket(); ImGui.EndTabItem(); }
 
             var flags = selectSettings ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
             selectSettings = false;
@@ -237,6 +391,473 @@ public sealed class MainWindow : Window
 
             ImGui.EndTabBar();
         }
+        DrawPayoutEditor();
+    }
+
+    private void DrawRetainerMarket()
+    {
+        var character = SelectedChar();
+        var from = FromUtc();
+        var snapshots = ledger.RetainerMarketSnapshots().Where(s => character == null || s.Character == character).ToList();
+        var sales = retainerSalesCache.Get(BaseKey(), () => ledger.EntriesSnapshot()
+            .Where(e => e.Source == EntrySources.Retainer && e.Kind == EntryKind.Sale &&
+                (character == null || e.Character == character))
+            .OrderByDescending(e => e.TimeUtc).ToList());
+        var known = ledger.RetainerList(character);
+        var retainers = snapshots.Select(s => (s.Character, s.Retainer))
+            .Concat(sales.Select(e => (e.Character, RetainerOf(e))))
+            .Concat(known.Select(r => (r.Character, r.Name))).ToList();
+
+        if (!ImGui.BeginTabBar("##retainer_market_views")) return;
+        if (ImGui.BeginTabItem(L.T("retmarket.active")))
+        {
+            var listings = marketListingCache.Get(BaseKey(), () => snapshots
+                .SelectMany(s => s.Listings.Select(l => (s, l, Market.Items.NameOf(l.ItemId)))).ToList());
+            var rows = listings.Where(r => MatchesRetainer(r.Scan.Character, r.Scan.Retainer, marketWorld, marketRetainer) &&
+                MatchesQuality(r.Listing.IsHq, marketQuality) && Contains(r.Name, marketSearch)).ToList();
+            Summary(new("retmarket.listingCount", Ui.Gil(rows.Count), Ui.Text),
+                new("retmarket.listedUnits", Ui.Gil(rows.Sum(r => (long)r.Listing.Quantity)), Ui.Text),
+                new("retmarket.askingValue", Ui.Gil(rows.Sum(r => r.Listing.UnitPrice * r.Listing.Quantity)), Ui.Gold));
+            var unscanned = known
+                .Where(r => MatchesRetainer(r.Character, r.Name, marketWorld, marketRetainer) &&
+                    !snapshots.Any(s => s.Character == r.Character && s.Retainer == r.Name))
+                .Select(r => $"{r.Name} ({r.Character})").ToList();
+            if (unscanned.Count > 0 &&
+                ImGui.CollapsingHeader(L.F("retmarket.unscanned", unscanned.Count) + "###retainer_market_unscanned"))
+                foreach (var retainer in unscanned) TextDimWrapped(retainer);
+            if (snapshots.Count == 0) TextDimWrapped(L.T("retmarket.scanHelp"));
+            var ordered = rows.OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase);
+            DrawRetainerListings(ordered.ThenBy(r => r.Scan.Character).ThenBy(r => r.Scan.Retainer), rows.Count, retainers);
+            ImGui.EndTabItem();
+        }
+        if (ImGui.BeginTabItem(L.T("retmarket.history")))
+        {
+            var rows = sales.Where(e => e.TimeUtc >= from && MatchesRetainer(e.Character, RetainerOf(e), marketWorld, marketRetainer) &&
+                MatchesQuality(e.ItemId == 0 && !e.IsHq ? null : e.IsHq, marketQuality) &&
+                (marketEvidence == 0 || RetainerEvidence(e) == marketEvidence) && Contains(L.ItemName(e.ItemName), marketSearch)).ToList();
+            var unitemized = rows.Where(e => SpecialItems.IsRetainerLump(e.ItemName)).ToList();
+            Summary(new("retmarket.net", Ui.Gil(rows.Sum(e => e.CountedGil)), Ui.Good),
+                new("retmarket.saleCount", Ui.Gil(rows.Count - unitemized.Count), Ui.Text),
+                new("retmarket.soldUnits", Ui.Gil(rows.Where(e => !SpecialItems.IsRetainerLump(e.ItemName)).Sum(e => (long)e.Quantity)), Ui.Text),
+                new("retmarket.unitemized", Ui.Gil(unitemized.Sum(e => e.TotalGil)), Ui.Gold));
+            DrawRetainerHistory(rows, retainers);
+            ImGui.EndTabItem();
+        }
+        ImGui.EndTabBar();
+    }
+
+    private void DrawMarketFilters(List<(string Character, string Retainer)> retainers, bool history)
+    {
+        var filters = new List<(int Column, bool Active, Action DrawPopup)>
+        {
+            (0, marketSearch.Length != 0, () => FilterSearch("##search", "sales.search", ref marketSearch)),
+            (1, marketQuality != 0, () => FilterOptions(QualityFilters(), ref marketQuality)),
+            (history ? 4 : 5, marketRetainer.HasValue, () => RetainerPopup(retainers, marketWorld, ref marketRetainer)),
+            (history ? 5 : 6, marketWorld != null, () =>
+            {
+                var previous = marketWorld;
+                WorldPopup(retainers, ref marketWorld);
+                if (marketWorld != previous && marketWorld != null && marketRetainer is { } selected &&
+                    WorldOf(selected.Character) != marketWorld) marketRetainer = null;
+            }),
+        };
+        if (history)
+            filters.Add((7, marketEvidence != 0, () => FilterOptions(
+                [L.T("all"), L.T("retmarket.notice"), L.T("retmarket.inferred"), L.T("retmarket.unitemized"),
+                    L.T("retmarket.legacy"), L.T("payout.manual")],
+                ref marketEvidence)));
+        FilterHeaders(8, history ? historySort : listingsSort, filters.ToArray());
+    }
+
+    private static int RetainerEvidence(LedgerEntry e) => e.ListingGrossGil.HasValue ? 2
+        : e.ReportedSaleGil.HasValue ? 1 : SpecialItems.IsRetainerLump(e.ItemName) ? 3 : e.ManuallyItemized ? 5 : 4;
+
+    private void DrawRetainerListings(IEnumerable<(RetainerMarketSnapshot Scan, RetainerMarketListing Listing, string Name)> rows,
+        int count, List<(string Character, string Retainer)> retainers)
+    {
+        if (!BeginRetainerMarketTable("##retainer_market_listings",
+            ("col.item", 0), ("filter.quality", 58), ("col.qty", 44), ("col.each", 76), ("col.total", 86),
+            ("retmarket.retainer", 104), ("retmarket.world", 98), ("retmarket.lastScan", 132))) return;
+
+        DrawMarketFilters(retainers, history: false);
+        if (count == 0) EmptyTableRow(0);
+        var ordered = listingsSort.Apply(rows, null, null, r => r.Listing.Quantity, r => r.Listing.UnitPrice,
+            r => r.Listing.UnitPrice * r.Listing.Quantity, null, null, r => r.Scan.TimeUtc);
+        foreach (var (scan, listing, name) in ordered.Take(1000))
+        {
+            ImGui.TableNextRow();
+            MarketCell(name);
+            MarketCell(listing.IsHq ? "HQ" : "NQ");
+            MarketCell(listing.Quantity.ToString());
+            MarketCell(Ui.Gil(listing.UnitPrice));
+            MarketCell(Ui.Gil(listing.UnitPrice * listing.Quantity), Ui.Gold);
+            MarketCell(scan.Retainer, detail: scan.Character);
+            MarketCell(scan.World);
+            MarketCell(Ui.Timestamp(scan.TimeUtc), Ui.Dim);
+        }
+        ImGui.EndTable();
+    }
+
+    private void DrawRetainerHistory(List<LedgerEntry> sales, List<(string Character, string Retainer)> retainers)
+    {
+        if (!BeginRetainerMarketTable("##retainer_market_history",
+            ("col.item", 0), ("filter.quality", 58), ("col.qty", 44), ("retmarket.net", 92), ("retmarket.retainer", 100),
+            ("retmarket.world", 96), ("col.time", 132), ("retmarket.evidence", 104))) return;
+
+        DrawMarketFilters(retainers, history: true);
+        if (sales.Count == 0) EmptyTableRow(0);
+        var ordered = historySort.Apply(sales, null, null, e => SpecialItems.IsRetainerLump(e.ItemName) ? null : e.Quantity,
+            e => e.TotalGil, null, null, e => e.TimeUtc, null);
+        foreach (var e in ordered.Take(1000))
+        {
+            var evidence = RetainerEvidence(e);
+            var retainer = RetainerOf(e);
+            var time = Ui.Timestamp(e.TimeUtc);
+            ImGui.TableNextRow();
+            MarketCell(L.ItemName(e.ItemName), detail: PayoutTooltip(e));
+            PayoutContext(e);
+            MarketCell(e.IsHq ? "HQ" : e.ItemId != 0 ? "NQ" : "–");
+            MarketCell(evidence == 3 ? "–" : e.Quantity.ToString());
+            MarketCell(Ui.Gil(e.TotalGil), Ui.Good,
+                e.ListingGrossGil is long gross ? L.F("retmarket.askingTotal", Ui.Gil(gross)) : null);
+            MarketCell(retainer.Length == 0 ? "–" : retainer, detail: e.Character);
+            MarketCell(WorldOf(e.Character));
+            MarketCell(time, Ui.Dim, evidence is 2 or 3 ? L.F("retmarket.detected", time) : null);
+            MarketCell(L.T(evidence switch
+            {
+                1 => "retmarket.notice", 2 => "retmarket.inferred", 3 => "retmarket.unitemized",
+                5 => "payout.manual", _ => "retmarket.legacy",
+            }));
+        }
+        ImGui.EndTable();
+    }
+
+    private static string? PayoutTooltip(LedgerEntry entry)
+    {
+        if (entry.Source != EntrySources.Retainer || !SpecialItems.IsRetainerLump(entry.ItemName)) return null;
+        if (entry.PossibleDuplicatePayout) return $"{PayoutReason(entry)}\n{L.F("payout.excluded", Ui.Gil(entry.TotalGil))}";
+        return $"{PayoutReason(entry)}\n{L.T("payout.rightClick")}";
+    }
+
+    private static string PayoutReason(LedgerEntry entry) => L.T(entry.PayoutStatus switch
+    {
+        RetainerPayoutStatus.NoBaseline => "payout.noBaseline",
+        RetainerPayoutStatus.WaitingForListings => "payout.waiting",
+        RetainerPayoutStatus.NoMatch => "payout.noMatch",
+        RetainerPayoutStatus.Ambiguous => "payout.ambiguous",
+        _ => "payout.unknown",
+    });
+
+    private void PayoutContext(LedgerEntry entry)
+    {
+        if (entry.Source != EntrySources.Retainer || !SpecialItems.IsRetainerLump(entry.ItemName)) return;
+        var openMenu = ImGui.IsItemHovered() && ImGui.IsMouseReleased(ImGuiMouseButton.Right);
+        const string menu = "##payout_row";
+        ImGui.PushID(entry.Id.ToString());
+        if (openMenu) ImGui.OpenPopup(menu);
+
+        var label = L.T("payout.edit");
+        var copyLabel = L.T("payout.copyDetails");
+        if (ImGui.IsPopupOpen(menu))
+        {
+            var style = ImGui.GetStyle();
+            var width = ImGui.CalcTextSize(label).X + 2 * (style.WindowPadding.X + style.FramePadding.X);
+            var height = ImGui.GetFrameHeight();
+            if (entry.MatchingDetails != null)
+            {
+                width = Math.Max(width, ImGui.CalcTextSize(copyLabel).X + 2 * (style.WindowPadding.X + style.FramePadding.X));
+                height += ImGui.GetTextLineHeightWithSpacing();
+            }
+            ImGui.SetNextWindowSize(new Vector2(width, height + 2 * style.WindowPadding.Y));
+        }
+        if (ImGui.BeginPopup(menu, ImGuiWindowFlags.NoScrollbar))
+        {
+            ImGui.BeginDisabled(entry.PossibleDuplicatePayout);
+            if (ImGui.Selectable(label))
+            {
+                payoutToEdit = entry;
+                payoutDrafts.Clear();
+                payoutDrafts.Add(new PayoutDraft { Net = entry.TotalGil.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+                payoutChanged = false;
+                openPayoutEditor = true;
+            }
+            ImGui.EndDisabled();
+            if (entry.MatchingDetails is { } details && ImGui.Selectable(copyLabel))
+            {
+                string Listing(RetainerMarketListing l) =>
+                    $"slot={l.Slot} item={l.ItemId} ({Items.NameOf(l.ItemId)}) hq={l.IsHq} qty={l.Quantity} unit={l.UnitPrice}";
+                ImGui.SetClipboardText(
+                    $"{entry.Retainer} ({entry.Character}) payout={entry.TotalGil} at={entry.TimeUtc:O}\n" +
+                    $"{PayoutReason(entry)}\nBefore={details.BeforeUtc:O} After={details.AfterUtc:O} Compared gil={details.ComparedGil}\n" +
+                    $"Candidates ({details.Candidates.Count}):\n{string.Join("\n", details.Candidates.Select(Listing))}\n" +
+                    $"Excluded ({details.Exclusions.Count}):\n" +
+                    string.Join("\n", details.Exclusions.Select(e => $"{Listing(e.Listing)} — {e.Reason}")));
+            }
+            ImGui.EndPopup();
+        }
+        ImGui.PopID();
+    }
+
+    private void DrawPayoutEditor()
+    {
+        if (payoutToEdit is not { } payout) return;
+        var title = L.T("payout.edit") + "###gilbanking_payout_editor";
+        if (openPayoutEditor)
+        {
+            ImGui.OpenPopup(title);
+            openPayoutEditor = false;
+        }
+
+        var scale = ImGuiHelpers.GlobalScale;
+        var viewport = ImGui.GetWindowViewport();
+        var size = Vector2.Min(new Vector2(525 * scale, 430 * scale), viewport.WorkSize);
+        ImGui.SetNextWindowPos(viewport.WorkPos + (viewport.WorkSize - size) / 2, ImGuiCond.Appearing);
+        ImGui.SetNextWindowSize(size, ImGuiCond.Appearing);
+        if (!ImGui.BeginPopupModal(title)) return;
+        ImGui.TextWrapped(L.F("payout.total", RetainerOf(payout), Ui.Gil(payout.TotalGil)));
+        ImGui.TextWrapped(L.T("payout.instructions"));
+        ImGui.Spacing();
+
+        decimal total = 0;
+        var valid = true;
+        var remove = -1;
+        if (ImGui.BeginChild("##payout_items", new Vector2(0, Math.Max(80 * scale, ImGui.GetContentRegionAvail().Y - 100 * scale)), true))
+        {
+            for (var i = 0; i < payoutDrafts.Count; i++)
+            {
+                var draft = payoutDrafts[i];
+                ImGui.PushID(i);
+                ImGui.SetNextItemWidth(-1);
+                ImGui.InputTextWithHint("##item_name", L.T("man.item"), ref draft.Name, 128);
+                ImGui.SetNextItemWidth(85 * scale);
+                ImGui.InputInt("##qty", ref draft.Quantity, 0);
+                ImGui.SameLine();
+                ImGui.TextUnformatted(L.T("col.qty"));
+                ImGui.SameLine();
+                ImGui.Checkbox("HQ", ref draft.IsHq);
+                ImGui.SameLine();
+                ImGui.SetNextItemWidth(130 * scale);
+                ImGui.InputTextWithHint("##net", L.T("retmarket.net"), ref draft.Net, 24, ImGuiInputTextFlags.CharsDecimal);
+                ImGui.SameLine();
+                ImGui.BeginDisabled(payoutDrafts.Count == 1);
+                if (ImGui.SmallButton("X")) remove = i;
+                ImGui.EndDisabled();
+                ImGui.Separator();
+                ImGui.PopID();
+
+                var hasAmount = long.TryParse(draft.Net, out var amount) && amount > 0 && amount <= payout.TotalGil;
+                if (hasAmount) total += amount;
+                valid &= hasAmount && draft.Quantity > 0 && !string.IsNullOrWhiteSpace(draft.Name) &&
+                    !draft.Name.TrimStart().StartsWith('@');
+            }
+        }
+        else valid = false;
+        ImGui.EndChild();
+
+        if (remove >= 0) payoutDrafts.RemoveAt(remove);
+        var added = ImGui.Button(L.T("payout.add"));
+        if (added) payoutDrafts.Add(new PayoutDraft());
+        var remaining = (decimal)payout.TotalGil - total;
+        ImGui.TextUnformatted(L.F("payout.remaining", remaining.ToString("N0", L.Culture)));
+        if (payoutChanged) TextDimWrapped(L.T("payout.changed"));
+        ImGui.BeginDisabled(!valid || remaining != 0 || remove >= 0 || added || payoutChanged);
+        if (ImGui.Button(L.T("payout.save")))
+        {
+            var items = payoutDrafts.Where(d => long.TryParse(d.Net, out _)).Select(d =>
+            {
+                var name = d.Name.Trim();
+                return new PayoutItem(Items.IdByName(name), name, d.IsHq, d.Quantity, long.Parse(d.Net));
+            }).ToList();
+            if (ledger.TryItemizePayout(payout.Id, items))
+            {
+                payoutToEdit = null;
+                ImGui.CloseCurrentPopup();
+            }
+            else payoutChanged = true;
+        }
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("payout.cancel")))
+        {
+            payoutToEdit = null;
+            ImGui.CloseCurrentPopup();
+        }
+        ImGui.EndPopup();
+    }
+
+    private static bool BeginRetainerMarketTable(string id, params (string Key, float Width)[] columns)
+    {
+        if (!ImGui.BeginTable(id, columns.Length, DataTableFlags,
+            new Vector2(0, ImGui.GetContentRegionAvail().Y)))
+            return false;
+        foreach (var (key, width) in columns)
+            ImGui.TableSetupColumn(L.T(key), width == 0 ? ImGuiTableColumnFlags.WidthStretch : ImGuiTableColumnFlags.WidthFixed,
+                width * ImGuiHelpers.GlobalScale);
+        return true;
+    }
+
+    private static void FilterHeaders(int columns, params (int Column, bool Active, Action DrawPopup)[] filters)
+        => FilterHeaders(columns, null, filters);
+
+    private static void FilterHeaders(int columns, ColumnSort? sort, params (int Column, bool Active, Action DrawPopup)[] filters)
+    {
+        var showVisibility = false;
+        ImGui.TableSetupScrollFreeze(0, 1);
+        ImGui.TableNextRow(ImGuiTableRowFlags.Headers);
+        for (var column = 0; column < columns; column++)
+        {
+            if (!ImGui.TableSetColumnIndex(column)) continue;
+            ImGui.PushID(column);
+            var label = ImGui.TableGetColumnName(column);
+            var filter = Array.Find(filters, f => f.Column == column);
+            if (filter.DrawPopup != null)
+                DrawHeaderWithArrow(label, filter.Active, FontAwesomeIcon.CaretDown);
+            else if (sort?.Column == column)
+                DrawHeaderWithArrow(label, true, sort.Descending ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretUp);
+            else
+                ImGui.TableHeader(label);
+
+            if (ImGui.GetIO().KeyShift && ImGui.IsMouseReleased(ImGuiMouseButton.Right) && ImGui.IsItemHovered())
+                showVisibility = true;
+
+            if (filter.DrawPopup != null)
+            {
+                if (ImGui.IsItemClicked())
+                {
+                    ImGui.OpenPopup("##column_filter");
+                    ImGui.SetNextWindowPos(new Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y), ImGuiCond.Appearing);
+                }
+                if (ImGui.IsPopupOpen("##column_filter"))
+                    ImGui.SetNextWindowSizeConstraints(new Vector2(100 * ImGuiHelpers.GlobalScale, 0),
+                        new Vector2(float.MaxValue, 320 * ImGuiHelpers.GlobalScale));
+                if (ImGui.BeginPopup("##column_filter"))
+                {
+                    filter.DrawPopup();
+                    ImGui.EndPopup();
+                }
+            }
+            else if (sort != null && !label.StartsWith("##", StringComparison.Ordinal) && ImGui.IsItemClicked())
+                sort.Select(column);
+            ImGui.PopID();
+        }
+
+        DrawColumnVisibility(columns, showVisibility);
+        DrawColumnFitOption(filters, sort);
+    }
+
+    private static void DrawColumnVisibility(int count, bool open)
+    {
+        var table = ImGuiP.GetCurrentTable();
+        if ((table.Flags & ImGuiTableFlags.Hideable) == 0) return;
+
+        const string popup = "##column_visibility";
+        if (open) ImGui.OpenPopup(popup);
+        if (!ImGui.IsPopupOpen(popup)) return;
+
+        var columns = new (string Name, ImGuiTableColumnFlags Flags)[count];
+        for (var i = 0; i < count; i++)
+            columns[i] = (ImGui.TableGetColumnName(i), ImGui.TableGetColumnFlags(i));
+        var enabled = columns.Count(c => (c.Flags & ImGuiTableColumnFlags.IsEnabled) != 0);
+
+        if (!ImGui.BeginPopup(popup)) return;
+        ImGui.TextUnformatted(L.T("table.columns"));
+        ImGui.Separator();
+        var changed = -1;
+        var visible = false;
+        for (var i = 0; i < count; i++)
+        {
+            var (name, flags) = columns[i];
+            if ((flags & ImGuiTableColumnFlags.Disabled) != 0) continue;
+            var shown = (flags & ImGuiTableColumnFlags.IsEnabled) != 0;
+            var locked = (flags & ImGuiTableColumnFlags.NoHide) != 0 || (shown && enabled == 1);
+            ImGui.PushID(i);
+            ImGui.BeginDisabled(locked);
+            if (ImGui.Checkbox(name.StartsWith("##", StringComparison.Ordinal) ? L.T("table.actions") : name, ref shown))
+            {
+                changed = i;
+                visible = shown;
+            }
+            ImGui.EndDisabled();
+            ImGui.PopID();
+        }
+        ImGui.EndPopup();
+        if (changed >= 0) ImGui.TableSetColumnEnabled(changed, visible);
+    }
+
+    private static unsafe void DrawColumnFitOption((int Column, bool Active, Action DrawPopup)[] filters, ColumnSort? sort)
+    {
+        var table = ImGuiP.GetCurrentTable();
+        if ((table.Flags & ImGuiTableFlags.Resizable) == 0 || !table.IsContextPopupOpen)
+            return;
+
+        // Dear ImGui draws its built-in options first. Append to the same popup.
+        var popup = ImGuiP.ImHashStr("##ContextMenu", table.ID);
+        if (!ImGuiP.BeginPopupEx(popup, ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar |
+            ImGuiWindowFlags.NoSavedSettings))
+            return;
+
+        var fit = ImGui.MenuItem(L.T("table.fitAll"));
+        ImGui.EndPopup();
+        if (!fit) return;
+
+        for (var i = 0; i < table.ColumnsCount; i++)
+        {
+            var column = new ImGuiTableColumnPtr(table.Columns.Data + i);
+            if ((column.Flags & ImGuiTableColumnFlags.NoResize) != 0 || !column.IsEnabled) continue;
+
+            var header = ImGui.TableGetColumnName(i);
+            var headerWidth = header.StartsWith("##", StringComparison.Ordinal) ? 0 : ImGui.CalcTextSize(header).X;
+            if (sort?.Column == i || filters.Any(f => f.Column == i))
+                headerWidth += ImGui.GetFontSize() + ImGui.GetStyle().CellPadding.X;
+            var width = Math.Max(column.WidthAuto, headerWidth);
+            if ((column.Flags & ImGuiTableColumnFlags.WidthStretch) != 0)
+                column.StretchWeight = width;
+            else
+                column.WidthRequest = width;
+        }
+        table.IsSettingsDirty = true;
+    }
+
+    private static void DrawHeaderWithArrow(string label, bool active, FontAwesomeIcon arrow)
+    {
+        var textPosition = ImGui.GetCursorScreenPos();
+        ImGui.TableHeader("##filter_header");
+        var cellEnd = ImGui.GetItemRectMax();
+        var size = ImGui.GetFontSize();
+        var iconPosition = new Vector2(cellEnd.X - size - ImGui.GetStyle().CellPadding.X, textPosition.Y);
+        var color = ImGui.GetColorU32(active ? Ui.Accent : ImGui.GetStyle().Colors[(int)ImGuiCol.Text]);
+        var drawList = ImGui.GetWindowDrawList();
+        if (iconPosition.X > textPosition.X)
+        {
+            drawList.PushClipRect(textPosition, new Vector2(iconPosition.X, cellEnd.Y), true);
+            drawList.AddText(textPosition, color, label);
+            drawList.PopClipRect();
+        }
+        if (iconPosition.X >= textPosition.X)
+            drawList.AddText(UiBuilder.IconFont, size, iconPosition, color, arrow.ToIconString());
+    }
+
+    private static void MarketCell(string value, Vector4? color = null, string? detail = null)
+        => TableCell(value, color, detail, showValueWithDetail: true);
+
+    private static void TableCell(string value, Vector4? color = null, string? detail = null,
+        bool showValueWithDetail = false, bool rightAlign = false)
+    {
+        ImGui.TableNextColumn();
+        var availableWidth = ImGui.GetContentRegionAvail().X;
+        var textWidth = rightAlign ? ImGui.CalcTextSize(value).X : 0;
+        if (rightAlign && textWidth < availableWidth)
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + availableWidth - textWidth);
+        if (color.HasValue) ImGui.PushStyleColor(ImGuiCol.Text, color.Value);
+        ImGui.TextUnformatted(value);
+        if (color.HasValue) ImGui.PopStyleColor();
+
+        if (!ImGui.IsItemHovered()) return;
+        var clipped = (rightAlign ? textWidth : ImGui.CalcTextSize(value).X) > availableWidth;
+        if (!string.IsNullOrEmpty(detail))
+            ImGui.SetTooltip(clipped || showValueWithDetail ? $"{value}\n{detail}" : detail);
+        else if (clipped)
+            ImGui.SetTooltip(value);
     }
 
     private void DrawHeader()
@@ -266,7 +887,6 @@ public sealed class MainWindow : Window
 
     private void DrawOverview()
     {
-        var s = ImGuiHelpers.GlobalScale;
         var ch = SelectedChar();
         var from = FromUtc();
 
@@ -275,39 +895,30 @@ public sealed class MainWindow : Window
             var (g, r) = ledger.LatestWealth(ch);
             return new OverviewData(
                 g, r,
+                ledger.GetWalletChange(ch, from),
                 ledger.GetTotals(ch, from),
-                ledger.GetDaily(ch, 14),
+                ledger.GetDaily(ch, from),
                 ledger.GetWealthSeries(ch, from));
         });
 
         var totals = d.Totals;
-        var session = tracker.HasSession ? tracker.CurrentGil - tracker.SessionStartGil : 0;
-
-        var gap = 10 * s;
-        var cardW = (ImGui.GetContentRegionAvail().X - gap * 3) / 4f;
-
-        Ui.Card(L.T("card.gil"), Ui.Gil(d.Gil), Ui.Gold, cardW, Ui.Gold);
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("card.retainer"), Ui.Gil(d.Retainer), Ui.Text, cardW, Ui.Accent, L.T("card.retainerSub"));
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("card.wealth"), Ui.Gil(d.Gil + d.Retainer), Ui.Text, cardW, Ui.Accent);
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("card.session"), Ui.Signed(session), Ui.SignColor(session), cardW, Ui.SignColor(session), L.T("card.sessionSub"));
-
-        ImGui.Spacing();
+        var period = Ranges()[rangeIdx];
+        Summary(new("card.gil", Ui.Gil(d.Gil), Ui.Gold, L.T("filter.currentBalance")),
+            new("card.retainer", Ui.Gil(d.Retainer), Ui.Accent, L.T("card.retainerSub")),
+            new("card.wealth", Ui.Gil(d.Gil + d.Retainer), Ui.Accent, L.T("filter.currentBalance")),
+            new("card.walletChange", d.WalletChange is long change ? Ui.Signed(change) : "–",
+                Ui.SignColor(d.WalletChange.GetValueOrDefault()), period));
 
         var avg = totals.SaleCount > 0 ? totals.Sales / totals.SaleCount : 0;
-        Ui.Card(L.T("card.revenue"), Ui.Gil(totals.Sales), Ui.Good, cardW, Ui.Good, L.F("card.salesCount", totals.SaleCount));
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("card.expenses"), Ui.Gil(totals.Purchases), Ui.Bad, cardW, Ui.Bad, L.F("card.purchCount", totals.PurchaseCount));
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("card.profit"), Ui.Signed(totals.Profit), Ui.SignColor(totals.Profit), cardW, Ui.SignColor(totals.Profit));
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("card.avg"), Ui.Gil(avg), Ui.Text, cardW, Ui.Accent);
+        Summary(new("card.revenue", Ui.Gil(totals.Sales), Ui.Good, L.F("card.salesCount", totals.SaleCount)),
+            new("card.expenses", Ui.Gil(totals.Purchases), Ui.Bad, L.F("card.purchCount", totals.PurchaseCount)),
+            new("card.recordedProfit", Ui.Signed(totals.Profit), Ui.SignColor(totals.Profit), period),
+            new("card.avg", Ui.Gil(avg), Ui.Accent));
 
         ImGui.Spacing();
-        ImGui.TextColored(Ui.Dim, L.T("chart.daily"));
-        Ui.BarChart("##gl_bars", d.Daily, 150);
+        TextDimWrapped(L.F("chart.daily", period));
+        TextDimWrapped(L.T("chart.recordedProfitHelp"));
+        Ui.DailyActivityChart("##gl_bars", d.Daily, 150);
 
         ImGui.Spacing();
         ImGui.TextColored(Ui.Dim, L.T("chart.wealth"));
@@ -322,26 +933,27 @@ public sealed class MainWindow : Window
         var ch = SelectedChar();
         var from = FromUtc();
 
-        var v = retainerCache.Get(BaseKey(), () =>
+        var known = ledger.RetainerList(ch);
+        var v = retainerCache.Get($"{BaseKey()}|{retainerWorld}|{retainerFilter}", () =>
         {
             // Einnahmen je Retainer im gewählten Zeitraum (aus den erfassten Retainer-Verkäufen).
             var income = new Dictionary<string, (long Sum, DateTime Last)>();
             foreach (var e in ledger.EntriesSnapshot())
             {
-                if (e.Source != EntrySources.Retainer || e.TimeUtc < from) continue;
+                if (e.Source != EntrySources.Retainer || e.Kind != EntryKind.Sale || e.TimeUtc < from) continue;
                 if (ch != null && e.Character != ch) continue;
 
-                var rn = !string.IsNullOrEmpty(e.Retainer) ? e.Retainer
-                       : SpecialItems.IsRetainerLump(e.ItemName) ? SpecialItems.RetainerNameOf(e.ItemName) : "";
+                var rn = RetainerOf(e);
                 if (rn.Length == 0) continue;
                 var k = e.Character + "|" + SpecialItems.Retainer(rn);
                 income.TryGetValue(k, out var cur);
-                income[k] = (cur.Sum + e.TotalGil, e.TimeUtc > cur.Last ? e.TimeUtc : cur.Last);
+                if (!e.PossibleDuplicatePayout)
+                    income[k] = (cur.Sum + e.TotalGil, e.TimeUtc > cur.Last ? e.TimeUtc : cur.Last);
             }
 
             var cards = new List<RetainerEntry>();
             long totalGil = 0, totalIncome = 0;
-            foreach (var r in ledger.RetainerList(ch))
+            foreach (var r in known.Where(r => MatchesRetainer(r.Character, r.Name, retainerWorld, retainerFilter)))
             {
                 income.TryGetValue(r.Character + "|" + SpecialItems.Retainer(r.Name), out var inc);
                 cards.Add(new RetainerEntry(r.Character, r.Name, r.Gil, inc.Sum, inc.Sum > 0 ? inc.Last : null));
@@ -351,25 +963,39 @@ public sealed class MainWindow : Window
             return new RetainerView(cards, totalGil, totalIncome);
         });
 
-        var gap = 10 * s;
-        var avail = ImGui.GetContentRegionAvail().X;
-        var sumW = (avail - gap * 2) / 3f;
-        var avg = v.Cards.Count > 0 ? v.TotalGil / v.Cards.Count : 0;
-
-        Ui.Card(L.T("card.retainer"), Ui.Gil(v.TotalGil), Ui.Gold, sumW, Ui.Gold, L.F("ret.count", v.Cards.Count));
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("ret.sumIncome"), Ui.Signed(v.TotalIncome), Ui.SignColor(v.TotalIncome), sumW, Ui.Good, Ranges()[Math.Clamp(rangeIdx, 0, 3)]);
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("ret.avg"), Ui.Gil(avg), Ui.Text, sumW, Ui.Accent);
+        Summary(new("card.retainer", Ui.Gil(v.TotalGil), Ui.Gold, L.T("card.retainerSub")),
+            new("ret.sumIncome", Ui.Signed(v.TotalIncome), Ui.Good, Ranges()[rangeIdx]),
+            new("tab.retainers", Ui.Gil(v.Cards.Count), Ui.Accent));
+        if (ImGui.BeginTable("##retainer_card_header", 3, ImGuiTableFlags.PadOuterX |
+            ImGuiTableFlags.SizingStretchSame))
+        {
+            ImGui.TableSetupColumn(L.T("retmarket.world"), ImGuiTableColumnFlags.WidthStretch, 1);
+            ImGui.TableSetupColumn("##gap", ImGuiTableColumnFlags.WidthFixed, 10 * s);
+            ImGui.TableSetupColumn(L.T("retmarket.retainer"), ImGuiTableColumnFlags.WidthStretch, 1);
+            var choices = known.Select(r => (r.Character, r.Name)).ToList();
+            FilterHeaders(3,
+                (0, retainerWorld != null, () =>
+                {
+                    var previous = retainerWorld;
+                    WorldPopup(choices, ref retainerWorld);
+                    if (retainerWorld != previous && retainerWorld != null && retainerFilter is { } selected &&
+                        WorldOf(selected.Character) != retainerWorld) retainerFilter = null;
+                }),
+                (2, retainerFilter.HasValue, () => RetainerPopup(choices, retainerWorld, ref retainerFilter)));
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.CellBg, ImGui.GetColorU32(ImGuiCol.WindowBg), 1);
+            ImGui.EndTable();
+        }
 
         ImGui.Spacing();
         if (v.Cards.Count == 0)
         {
-            ImGui.TextWrapped(L.T("ret.empty"));
+            ImGui.TextWrapped(L.T(known.Count == 0 ? "ret.empty" : "filter.empty"));
             return;
         }
 
         // Kästchen: so viele Spalten wie passen, Breite füllt die Zeile.
+        var gap = 10 * s;
+        var avail = ImGui.GetContentRegionAvail().X;
         var minW = 270 * s;
         var cols = Math.Max(1, (int)((avail + gap) / (minW + gap)));
         var w = (avail - gap * (cols - 1)) / cols;
@@ -398,12 +1024,25 @@ public sealed class MainWindow : Window
         var from = FromUtc();
         var kindNames = KindNames();
 
-        ImGui.SetNextItemWidth(240 * s);
-        ImGui.InputText("##gl_search", ref search, 128);
-        ImGui.SameLine();
-        ImGui.TextColored(Ui.Dim, L.T("sales.search"));
-        ImGui.SameLine(0, 20 * s);
-        Combo("##gl_kind", 130 * s, KindFilters(), ref kindFilter);
+        var all = salesCache.Get(BaseKey(), () => ledger.EntriesSnapshot()
+            .Where(e => !e.IsExpenseEntry && e.TimeUtc >= from && (ch == null || e.Character == ch))
+            .OrderByDescending(e => e.TimeUtc).ToList());
+        var matching = all.Where(e => (salesSource == null || e.Source == salesSource) &&
+            (Contains(L.ItemName(e.ItemName), search) ||
+             (e.ItemName == SpecialItems.MarketPurchaseBatch && Contains(e.Note, search)))).ToList();
+        var sold = matching.Where(e => e.Kind == EntryKind.Sale).Sum(e => e.CountedGil);
+        var bought = matching.Where(e => e.Kind == EntryKind.Purchase).Sum(e => e.TotalGil);
+        bool MatchesType(LedgerEntry e) => kindFilter == 0 || (int)e.Kind == kindFilter - 1;
+        Summary(TypeCard("card.revenue", sold, Ui.Good, EntryKind.Sale, "filter.showSales"),
+            TypeCard("card.expenses", bought, Ui.Bad, EntryKind.Purchase, "filter.showPurchases"),
+            new("card.profit", Ui.Signed(sold - bought), Ui.SignColor(sold - bought)),
+            new("filter.transactions", Ui.Gil(matching.Count(MatchesType)), Ui.Accent));
+        var rows = matching.Where(MatchesType).ToList();
+
+        var sources = all.Select(e => e.Source).Distinct().OrderBy(e => L.Source(e)).ToList();
+        if (salesSource is { } selectedSource && !sources.Contains(selectedSource))
+            sources.Add(selectedSource);
+        var sourceIndex = salesSource == null ? 0 : sources.IndexOf(salesSource) + 1;
 
         if (ImGui.CollapsingHeader(L.T("sales.add") + "###gl_manual"))
         {
@@ -456,31 +1095,21 @@ public sealed class MainWindow : Window
             }
         }
 
-        var lumps = ledger.CountRetainerLumps(ch);
+        var lumps = rows.Count(e => SpecialItems.IsRetainerLump(e.ItemName));
         if (lumps > 0)
-            ImGui.TextColored(Ui.Gold, L.F("sales.unresolved", lumps));
-
-        var kf = kindFilter;
-        var q = search;
-        var rows = salesCache.Get($"{BaseKey()}|{q}|{kf}", () => ledger.EntriesSnapshot()
-            .Where(e => e.TimeUtc >= from && (ch == null || e.Character == ch))
-            .Where(e => !e.IsExpenseEntry)
-            .Where(e => kf == 0 || (int)e.Kind == kf - 1)
-            .Where(e => q.Length == 0 || e.ItemName.Contains(q, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(e => e.TimeUtc)
-            .Take(1000)
-            .ToList());
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, Ui.Gold);
+            ImGui.TextWrapped(L.F("sales.unresolved", lumps));
+            ImGui.PopStyleColor();
+        }
 
         ImGui.Spacing();
-        const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable |
-                                      ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.SizingStretchProp;
 
         Guid? toDelete = null;
-        if (ImGui.BeginTable("##gl_sales", 9, flags, new Vector2(0, ImGui.GetContentRegionAvail().Y)))
+        if (ImGui.BeginTable("##gl_sales", 9, DataTableFlags, new Vector2(0, ImGui.GetContentRegionAvail().Y)))
         {
-            ImGui.TableSetupScrollFreeze(0, 1);
             ImGui.TableSetupColumn(L.T("col.time"), ImGuiTableColumnFlags.WidthFixed, 125 * s);
-            ImGui.TableSetupColumn(L.T("col.type"), ImGuiTableColumnFlags.WidthFixed, 75 * s);
+            ImGui.TableSetupColumn(L.T("col.type"), ImGuiTableColumnFlags.WidthFixed, 97 * s);
             ImGui.TableSetupColumn(L.T("col.item"), ImGuiTableColumnFlags.WidthStretch, 3f);
             ImGui.TableSetupColumn(L.T("col.qty"), ImGuiTableColumnFlags.WidthFixed, 55 * s);
             ImGui.TableSetupColumn(L.T("col.each"), ImGuiTableColumnFlags.WidthFixed, 95 * s);
@@ -488,31 +1117,43 @@ public sealed class MainWindow : Window
             ImGui.TableSetupColumn(L.T("col.char"), ImGuiTableColumnFlags.WidthStretch, 1.6f);
             ImGui.TableSetupColumn(L.T("col.source"), ImGuiTableColumnFlags.WidthFixed, 105 * s);
             ImGui.TableSetupColumn("##del", ImGuiTableColumnFlags.WidthFixed, 28 * s);
-            ImGui.TableHeadersRow();
+            FilterHeaders(9, salesSort,
+                (1, kindFilter != 0, () => FilterOptions(KindFilters(), ref kindFilter)),
+                (2, search.Length != 0, () => FilterSearch("##search", "sales.search", ref search)),
+                (7, salesSource != null, () =>
+                {
+                    FilterOptions([L.T("all"), .. sources.Select(L.Source)], ref sourceIndex);
+                    salesSource = sourceIndex == 0 ? null : sources[sourceIndex - 1];
+                }));
+            if (rows.Count == 0) EmptyTableRow(2);
 
-            for (var i = 0; i < rows.Count; i++)
+            var ordered = salesSort.Apply(rows, e => e.TimeUtc, null, null,
+                e => e.ItemName == SpecialItems.MarketPurchaseBatch ? null : e.Quantity,
+                e => e.ItemName == SpecialItems.MarketPurchaseBatch ? null : e.UnitGil,
+                e => e.TotalGil, e => e.Character);
+            foreach (var e in ordered.Take(1000))
             {
-                var e = rows[i];
-                ImGui.PushID(i);
+                ImGui.PushID(e.Id.ToString());
                 ImGui.TableNextRow();
 
-                ImGui.TableNextColumn();
-                ImGui.TextColored(Ui.Dim, e.TimeUtc.ToLocalTime().ToString("g", L.Culture));
-                ImGui.TableNextColumn();
-                ImGui.TextColored(e.Kind == EntryKind.Sale ? Ui.Good : Ui.Bad, kindNames[(int)e.Kind]);
-                ImGui.TableNextColumn();
-                ImGui.Text(L.ItemName(e.ItemName) + (e.IsHq ? " ★" : ""));
-                if (!string.IsNullOrEmpty(e.Note) && ImGui.IsItemHovered()) ImGui.SetTooltip(e.Note);
-                ImGui.TableNextColumn();
-                ImGui.Text(e.Quantity.ToString());
-                ImGui.TableNextColumn();
-                ImGui.Text(Ui.Gil(e.UnitGil));
-                ImGui.TableNextColumn();
-                ImGui.TextColored(e.Kind == EntryKind.Sale ? Ui.Good : Ui.Bad, Ui.Gil(e.TotalGil));
-                ImGui.TableNextColumn();
-                ImGui.TextColored(Ui.Dim, e.Character);
-                ImGui.TableNextColumn();
-                ImGui.TextColored(Ui.Dim, L.Source(e.Source));
+                var amountColor = e.Kind == EntryKind.Sale ? Ui.Good : Ui.Bad;
+                TableCell(Ui.Timestamp(e.TimeUtc), Ui.Dim);
+                TableCell(kindNames[(int)e.Kind], amountColor);
+                var itemDetail = PayoutTooltip(e);
+                if (!string.IsNullOrEmpty(e.Note))
+                    itemDetail = itemDetail == null ? e.Note : $"{e.Note}\n{itemDetail}";
+                TableCell(L.ItemName(e.ItemName) + (e.IsHq ? " ★" : ""), detail: itemDetail);
+                PayoutContext(e);
+                var combined = e.ItemName == SpecialItems.MarketPurchaseBatch;
+                TableCell(combined ? "–" : e.Quantity.ToString());
+                TableCell(combined ? "–" : Ui.Gil(e.UnitGil));
+                var priceDetail = e.ReportedSaleGil is long reported && reported != e.TotalGil
+                    ? L.F("sales.reportedPrice", Ui.Gil(reported)) : null;
+                if (e.PossibleDuplicatePayout)
+                    priceDetail = L.F("payout.excluded", Ui.Gil(e.TotalGil));
+                TableCell(Ui.Gil(e.TotalGil), e.PossibleDuplicatePayout ? Ui.Dim : amountColor, priceDetail);
+                TableCell(e.Character, Ui.Dim);
+                TableCell(L.Source(e.Source), Ui.Dim);
                 ImGui.TableNextColumn();
                 // Bei aktivem Schutz ("Verkaufsdaten nie löschen") ist das Löschen gesperrt.
                 ImGui.BeginDisabled(ledger.ProtectSales);
@@ -527,6 +1168,16 @@ public sealed class MainWindow : Window
 
         if (toDelete != null) ledger.RemoveEntry(toDelete.Value);
     }
+
+    private SummaryCard TypeCard(string key, long total, Vector4 color, EntryKind kind, string hint)
+    {
+        var filter = (int)kind + 1;
+        return FilterCard(key, total, color, kindFilter == filter, hint, () => kindFilter = kindFilter == filter ? 0 : filter);
+    }
+
+    private static SummaryCard FilterCard(string key, long total, Vector4 color, bool selected, string hint,
+        Action toggle, string? detail = null) =>
+        new(key, Ui.Gil(total), color, detail, toggle, selected, L.T(selected ? "filter.clearType" : hint));
 
     // ---------- Schnäppchen ----------
 
@@ -660,7 +1311,6 @@ public sealed class MainWindow : Window
                                       ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.SizingStretchProp;
         if (ImGui.BeginTable("##gl_deals", 9, flags, new Vector2(0, ImGui.GetContentRegionAvail().Y)))
         {
-            ImGui.TableSetupScrollFreeze(0, 1);
             ImGui.TableSetupColumn(L.T("col.item"), ImGuiTableColumnFlags.WidthStretch, 3f);
             ImGui.TableSetupColumn(L.T("deals.colWorld"), ImGuiTableColumnFlags.WidthStretch, 1.2f);
             ImGui.TableSetupColumn(L.T("deals.colBuy"), ImGuiTableColumnFlags.WidthStretch, 1.4f);
@@ -670,12 +1320,13 @@ public sealed class MainWindow : Window
             ImGui.TableSetupColumn(L.T("deals.colVelocity"), ImGuiTableColumnFlags.WidthStretch, 1f);
             ImGui.TableSetupColumn(L.T("deals.colAge"), ImGuiTableColumnFlags.WidthStretch, 1f);
             ImGui.TableSetupColumn(L.T("deals.colNote"), ImGuiTableColumnFlags.WidthStretch, 1.3f);
-            ImGui.TableHeadersRow();
+            FilterHeaders(9, dealsSort);
 
-            for (var i = 0; i < rows.Count; i++)
+            var ordered = dealsSort.Apply(rows, r => r.Name, r => r.BuyWorld, r => r.BuyPrice, r => r.HomePrice,
+                r => r.Profit, r => r.Margin, r => r.Velocity, r => -r.Updated?.Ticks, r => r.Suspicious);
+            foreach (var r in ordered)
             {
-                var r = rows[i];
-                ImGui.PushID(i);
+                ImGui.PushID($"{r.ItemId}:{r.BuyWorld}:{r.Hq}");
                 ImGui.TableNextRow();
 
                 ImGui.TableNextColumn();
@@ -776,30 +1427,28 @@ public sealed class MainWindow : Window
         var rowsH = Math.Min(config.Watchlist.Count, 6) * 24f * s + 30f * s;
         if (ImGui.BeginTable("##gl_watchtable", 6, flags, new Vector2(0, rowsH)))
         {
-            ImGui.TableSetupScrollFreeze(0, 1);
             ImGui.TableSetupColumn(L.T("col.item"), ImGuiTableColumnFlags.WidthStretch, 3f);
             ImGui.TableSetupColumn(L.T("watch.colWish"), ImGuiTableColumnFlags.WidthStretch, 1.2f);
             ImGui.TableSetupColumn(L.T("deals.colBuy"), ImGuiTableColumnFlags.WidthStretch, 1.6f);
             ImGui.TableSetupColumn(L.T("deals.colWorld"), ImGuiTableColumnFlags.WidthStretch, 1.2f);
             ImGui.TableSetupColumn(L.T("deals.colAge"), ImGuiTableColumnFlags.WidthStretch, 1f);
             ImGui.TableSetupColumn("##x", ImGuiTableColumnFlags.WidthFixed, 80 * s);
-            ImGui.TableHeadersRow();
+            FilterHeaders(6, watchSort);
 
             var results = deals.WatchRows;
             WatchItem? remove = null;
             // Treffer (Preis auf/unter Wunschpreis) stehen oben, danach in der Reihenfolge der Eingabe.
-            var order = Enumerable.Range(0, config.Watchlist.Count)
-                .OrderByDescending(k =>
-                {
-                    var wk = config.Watchlist[k];
-                    return results.FirstOrDefault(x => x.ItemId == wk.ItemId && x.Quality == wk.Quality)?.Hit == true;
-                })
-                .ToList();
-            foreach (var i in order)
+            var watched = config.Watchlist.Select((item, index) => (Item: item, Index: index,
+                    Result: results.FirstOrDefault(r => r.ItemId == item.ItemId && r.Quality == item.Quality)))
+                .OrderByDescending(r => r.Result?.Hit == true);
+            var ordered = watchSort.Apply(watched, r => Items.NameOf(r.Item.ItemId),
+                r => r.Item.MaxPrice > 0 ? r.Item.MaxPrice : null,
+                r => r.Result is { Found: true } found ? found.Price : null,
+                r => r.Result is { Found: true } found ? found.World : null,
+                r => -r.Result?.Updated?.Ticks);
+            foreach (var (w, index, row) in ordered)
             {
-                var w = config.Watchlist[i];
-                var row = results.FirstOrDefault(x => x.ItemId == w.ItemId && x.Quality == w.Quality);
-                ImGui.PushID(i);
+                ImGui.PushID(index);
                 ImGui.TableNextRow();
 
                 var qLabel = w.Quality == 1 ? " NQ" : w.Quality == 2 ? " HQ" : "";
@@ -839,65 +1488,79 @@ public sealed class MainWindow : Window
         var ch = SelectedChar();
         var from = FromUtc();
 
-        var v = expenseCache.Get(BaseKey(), () => new ExpenseView(
-            ledger.GetExpenseTotals(ch, from),
-            ledger.EntriesSnapshot()
-                .Where(e => e.IsExpenseEntry && e.TimeUtc >= from && (ch == null || e.Character == ch))
-                .OrderByDescending(e => e.TimeUtc)
-                .Take(1000)
-                .ToList()));
-
-        var gap = 10 * s;
-        var cardW = (ImGui.GetContentRegionAvail().X - gap * 2) / 3f;
-        var sums = v.Sums;
-        Ui.Card(L.T("exp.cardRepair"), Ui.Gil(sums.Repair), Ui.Bad, cardW, Ui.Bad, L.F("exp.count", sums.RepairCount));
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("exp.cardOut"), Ui.Gil(sums.OtherOut), Ui.Bad, cardW, Ui.Bad, L.F("exp.count", sums.OtherOutCount));
-        ImGui.SameLine(0, gap);
-        Ui.Card(L.T("exp.cardIn"), Ui.Gil(sums.OtherIn), Ui.Good, cardW, Ui.Good, L.F("exp.count", sums.OtherInCount));
-
-        ImGui.Spacing();
+        var all = expenseCache.Get(BaseKey(), () => ledger.EntriesSnapshot()
+            .Where(e => e.IsExpenseEntry && e.TimeUtc >= from && (ch == null || e.Character == ch))
+            .OrderByDescending(e => e.TimeUtc).ToList());
+        var matching = all.Where(e => Contains(e.Note, expenseSearch)).ToList();
+        var cards = new[] { "exp.cardRepair", "exp.cardTeleport", "exp.cardOut", "exp.cardIn" };
+        Summary(cards.Select((key, i) =>
+        {
+            var filter = i + 1;
+            var category = matching.Where(e => ExpenseCategory(e) == filter).ToList();
+            return FilterCard(key, category.Sum(e => e.TotalGil), i == 3 ? Ui.Good : Ui.Bad,
+                expenseType == filter, "filter.showType", () => expenseType = expenseType == filter ? 0 : filter,
+                L.F("exp.count", category.Count));
+        }).ToArray());
         ImGui.TextWrapped(L.T("exp.hint"));
         ImGui.Spacing();
 
-        if (v.Rows.Count == 0)
-        {
-            ImGui.TextColored(Ui.Dim, L.T("exp.empty"));
-            return;
-        }
-
-        const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable |
-                                      ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.SizingStretchProp;
-
         Guid? toDelete = null;
-        if (ImGui.BeginTable("##gl_exp", 6, flags, new Vector2(0, ImGui.GetContentRegionAvail().Y)))
+        LedgerEntry? toEdit = null;
+        if (ImGui.BeginTable("##gl_exp", 6, DataTableFlags, new Vector2(0, ImGui.GetContentRegionAvail().Y)))
         {
-            ImGui.TableSetupScrollFreeze(0, 1);
             ImGui.TableSetupColumn(L.T("col.time"), ImGuiTableColumnFlags.WidthFixed, 125 * s);
             ImGui.TableSetupColumn(L.T("col.type"), ImGuiTableColumnFlags.WidthStretch, 2f);
             ImGui.TableSetupColumn(L.T("col.total"), ImGuiTableColumnFlags.WidthFixed, 115 * s);
             ImGui.TableSetupColumn(L.T("col.details"), ImGuiTableColumnFlags.WidthStretch, 4f);
             ImGui.TableSetupColumn(L.T("col.char"), ImGuiTableColumnFlags.WidthStretch, 1.6f);
             ImGui.TableSetupColumn("##del", ImGuiTableColumnFlags.WidthFixed, 28 * s);
-            ImGui.TableHeadersRow();
+            FilterHeaders(6, expensesSort,
+                (1, expenseType != 0, () => FilterOptions([L.T("all"), .. cards.Select(L.T)], ref expenseType)),
+                (3, expenseSearch.Length != 0, () => FilterSearch("##search", "filter.details", ref expenseSearch)));
+            var rows = matching.Where(e => expenseType == 0 || ExpenseCategory(e) == expenseType).ToList();
+            if (rows.Count == 0) EmptyTableRow(3);
 
-            for (var i = 0; i < v.Rows.Count; i++)
+            var ordered = expensesSort.Apply(rows, e => e.TimeUtc, null,
+                e => e.Kind == EntryKind.Sale ? e.TotalGil : -e.TotalGil, null, e => e.Character);
+            foreach (var e in ordered.Take(1000))
             {
-                var e = v.Rows[i];
                 var income = e.Kind == EntryKind.Sale;
-                ImGui.PushID(i);
+                ImGui.PushID(e.Id.ToString());
                 ImGui.TableNextRow();
 
                 ImGui.TableNextColumn();
-                ImGui.TextColored(Ui.Dim, e.TimeUtc.ToLocalTime().ToString("g", L.Culture));
+                ImGui.TextColored(Ui.Dim, Ui.Timestamp(e.TimeUtc));
                 ImGui.TableNextColumn();
-                var label = e.Source == EntrySources.Other ? (income ? L.T("exp.otherIn") : L.T("exp.otherOut")) : L.T("src.Repair");
+                var label = e.Source == EntrySources.Other
+                    ? L.T(income ? "exp.otherIn" : "exp.otherOut")
+                    : L.Source(e.Source == EntrySources.Teleport ? EntrySources.Teleport : EntrySources.Repair);
                 ImGui.Text(label);
                 ImGui.TableNextColumn();
                 ImGui.TextColored(income ? Ui.Good : Ui.Bad, (income ? "+" : "-") + Ui.Gil(e.TotalGil));
                 ImGui.TableNextColumn();
-                ImGui.TextColored(Ui.Dim, e.Note ?? "");
-                if (!string.IsNullOrEmpty(e.Note) && ImGui.IsItemHovered()) ImGui.SetTooltip(e.Note);
+                if (!income && e.Source == EntrySources.Other)
+                {
+                    // Give blank notes a full-width hover target too. Draw the note as plain text, not an ImGui label.
+                    var position = ImGui.GetCursorScreenPos();
+                    ImGui.Selectable("##expense_details");
+                    var end = ImGui.GetItemRectMax();
+                    var drawList = ImGui.GetWindowDrawList();
+                    drawList.PushClipRect(position, end, true);
+                    drawList.AddText(position, ImGui.GetColorU32(Ui.Dim), string.IsNullOrEmpty(e.Note) ? "–" : e.Note);
+                    drawList.PopClipRect();
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(string.IsNullOrEmpty(e.Note) ? L.T("exp.detailsHint") : $"{e.Note}\n{L.T("exp.detailsHint")}");
+                    if (ImGui.BeginPopupContextItem("##expense_details_menu"))
+                    {
+                        if (ImGui.Selectable(L.T("exp.editDetails"))) toEdit = e;
+                        ImGui.EndPopup();
+                    }
+                }
+                else
+                {
+                    ImGui.TextColored(Ui.Dim, e.Note ?? "");
+                    if (!string.IsNullOrEmpty(e.Note) && ImGui.IsItemHovered()) ImGui.SetTooltip(e.Note);
+                }
                 ImGui.TableNextColumn();
                 ImGui.TextColored(Ui.Dim, e.Character);
                 ImGui.TableNextColumn();
@@ -911,7 +1574,42 @@ public sealed class MainWindow : Window
         }
 
         if (toDelete != null) ledger.RemoveEntry(toDelete.Value);
+        DrawExpenseDetailsEditor(toEdit);
     }
+
+    private void DrawExpenseDetailsEditor(LedgerEntry? toEdit)
+    {
+        var title = L.T("exp.editDetails") + "###expense_details_editor";
+        if (toEdit != null)
+        {
+            expenseDetailsId = toEdit.Id;
+            expenseDetailsDraft = toEdit.Note ?? "";
+            expenseDetailsSaveFailed = false;
+            ImGui.OpenPopup(title);
+        }
+
+        if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize)) return;
+        if (ImGui.IsWindowAppearing()) ImGui.SetKeyboardFocusHere();
+        ImGui.SetNextItemWidth(420 * ImGuiHelpers.GlobalScale);
+        ImGui.InputText("##expense_details_draft", ref expenseDetailsDraft, Math.Max(4096, expenseDetailsDraft.Length + 1));
+        if (expenseDetailsSaveFailed) ImGui.TextColored(Ui.Bad, L.T("exp.detailsMissing"));
+
+        if (ImGui.Button(L.T("exp.saveDetails")) && expenseDetailsId is Guid id)
+        {
+            expenseDetailsSaveFailed = !ledger.TryEditOtherExpenseDetails(id, expenseDetailsDraft);
+            if (!expenseDetailsSaveFailed) ImGui.CloseCurrentPopup();
+        }
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("payout.cancel"))) ImGui.CloseCurrentPopup();
+        ImGui.EndPopup();
+    }
+
+    private static int ExpenseCategory(LedgerEntry e) => e.Source switch
+    {
+        EntrySources.Teleport => 2,
+        EntrySources.Other => e.Kind == EntryKind.Sale ? 4 : 3,
+        _ => 1,
+    };
 
     // ---------- Items ----------
 
@@ -921,57 +1619,56 @@ public sealed class MainWindow : Window
         var ch = SelectedChar();
         var from = FromUtc();
 
-        ImGui.TextColored(Ui.Dim, L.T("items.sortBy"));
-        ImGui.SameLine();
-        Combo("##gl_itemsort", 190 * s, ItemSorts(), ref itemSort);
-
-        var sort = itemSort;
-        var sorted = itemsCache.Get($"{BaseKey()}|{sort}", () =>
+        var stats = itemsCache.Get($"{BaseKey()}|{itemQuality}",
+            () => ledger.GetItemStats(ch, from, itemQuality == 0 ? null : itemQuality == 2));
+        var matching = stats.Where(it => Contains(L.ItemName(it.Name), itemSearch)).ToList();
+        var sold = matching.Sum(it => it.SoldGil);
+        var bought = matching.Sum(it => it.BoughtGil);
+        bool MatchesType(ItemStat item) => itemType switch
         {
-            var stats = ledger.GetItemStats(ch, from);
-            IEnumerable<ItemStat> ordered = sort switch
-            {
-                1 => stats.OrderByDescending(x => x.SoldQty),
-                2 => stats.OrderByDescending(x => x.AvgSale),
-                3 => stats.OrderByDescending(x => x.Profit),
-                _ => stats.OrderByDescending(x => x.SoldGil),
-            };
-            return ordered.ToList();
-        });
+            EntryKind.Sale => item.SaleCount > 0,
+            EntryKind.Purchase => item.BoughtQty > 0,
+            _ => true,
+        };
+        Summary(FilterCard("card.revenue", sold, Ui.Good, itemType == EntryKind.Sale, "filter.itemsSold",
+                () => itemType = itemType == EntryKind.Sale ? null : EntryKind.Sale),
+            FilterCard("card.expenses", bought, Ui.Bad, itemType == EntryKind.Purchase, "filter.itemsBought",
+                () => itemType = itemType == EntryKind.Purchase ? null : EntryKind.Purchase),
+            new("col.net", Ui.Signed(sold - bought), Ui.SignColor(sold - bought)),
+            new("filter.distinctItems", Ui.Gil(matching.Count(MatchesType)), Ui.Accent));
+        var rows = matching.Where(MatchesType).ToList();
 
-        ImGui.Spacing();
-        const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable |
-                                      ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.SizingStretchProp;
-
-        if (ImGui.BeginTable("##gl_items", 7, flags, new Vector2(0, ImGui.GetContentRegionAvail().Y)))
+        if (ImGui.BeginTable("##gl_item_financials", 9, DataTableFlags, new Vector2(0, ImGui.GetContentRegionAvail().Y)))
         {
-            ImGui.TableSetupScrollFreeze(0, 1);
             ImGui.TableSetupColumn(L.T("col.item"), ImGuiTableColumnFlags.WidthStretch, 3f);
-            ImGui.TableSetupColumn(L.T("col.sales"), ImGuiTableColumnFlags.WidthFixed, 75 * s);
-            ImGui.TableSetupColumn(L.T("col.qty"), ImGuiTableColumnFlags.WidthFixed, 65 * s);
-            ImGui.TableSetupColumn(L.T("col.revenue"), ImGuiTableColumnFlags.WidthFixed, 110 * s);
-            ImGui.TableSetupColumn(L.T("col.avgSale"), ImGuiTableColumnFlags.WidthFixed, 105 * s);
-            ImGui.TableSetupColumn(L.T("col.avgBuy"), ImGuiTableColumnFlags.WidthFixed, 105 * s);
-            ImGui.TableSetupColumn(L.T("col.profit"), ImGuiTableColumnFlags.WidthFixed, 110 * s);
-            ImGui.TableHeadersRow();
+            ImGui.TableSetupColumn(L.T("filter.quality"), ImGuiTableColumnFlags.WidthFixed, 58 * s);
+            ImGui.TableSetupColumn(L.T("col.sales"), ImGuiTableColumnFlags.WidthFixed, 48 * s);
+            ImGui.TableSetupColumn(L.T("col.qty"), ImGuiTableColumnFlags.WidthFixed, 45 * s);
+            ImGui.TableSetupColumn(L.T("col.revenue"), ImGuiTableColumnFlags.WidthFixed, 98 * s);
+            ImGui.TableSetupColumn(L.T("col.expenses"), ImGuiTableColumnFlags.WidthFixed, 98 * s);
+            ImGui.TableSetupColumn(L.T("col.net"), ImGuiTableColumnFlags.WidthFixed, 98 * s);
+            ImGui.TableSetupColumn(L.T("col.avgSale"), ImGuiTableColumnFlags.WidthFixed, 76 * s);
+            ImGui.TableSetupColumn(L.T("col.avgBuy"), ImGuiTableColumnFlags.WidthFixed, 76 * s);
+            FilterHeaders(9, itemsSort,
+                (0, itemSearch.Length != 0, () => FilterSearch("##search", "sales.search", ref itemSearch)),
+                (1, itemQuality != 0, () => FilterOptions(QualityFilters(), ref itemQuality)));
+            if (rows.Count == 0) EmptyTableRow(0);
 
-            foreach (var it in sorted)
+            var ordered = itemsSort.Apply(rows, null, null, it => it.SaleCount, it => it.SoldQty,
+                it => it.SoldGil, it => it.BoughtGil, it => it.Profit,
+                it => it.SoldQty > 0 ? it.AvgSale : null, it => it.BoughtQty > 0 ? it.AvgBuy : null);
+            foreach (var it in ordered.Take(1000))
             {
                 ImGui.TableNextRow();
-                ImGui.TableNextColumn();
-                ImGui.Text(L.ItemName(it.Name));
-                ImGui.TableNextColumn();
-                ImGui.Text(it.SaleCount.ToString());
-                ImGui.TableNextColumn();
-                ImGui.Text(it.SoldQty.ToString());
-                ImGui.TableNextColumn();
-                ImGui.TextColored(Ui.Good, Ui.Gil(it.SoldGil));
-                ImGui.TableNextColumn();
-                ImGui.Text(it.SoldQty > 0 ? Ui.Gil(it.AvgSale) : "–");
-                ImGui.TableNextColumn();
-                ImGui.Text(it.BoughtQty > 0 ? Ui.Gil(it.AvgBuy) : "–");
-                ImGui.TableNextColumn();
-                ImGui.TextColored(Ui.SignColor(it.Profit), Ui.Signed(it.Profit));
+                TableCell(L.ItemName(it.Name));
+                TableCell(itemQuality == 0 ? "–" : itemQuality == 2 ? "HQ" : "NQ");
+                TableCell(it.SaleCount.ToString(), rightAlign: true);
+                TableCell(it.SoldQty.ToString(), rightAlign: true);
+                TableCell(Ui.Gil(it.SoldGil), it.SoldGil > 0 ? Ui.Good : Ui.Dim, rightAlign: true);
+                TableCell(Ui.Gil(it.BoughtGil), it.BoughtGil > 0 ? Ui.Bad : Ui.Dim, rightAlign: true);
+                TableCell(Ui.Signed(it.Profit), Ui.SignColor(it.Profit), rightAlign: true);
+                TableCell(it.SoldQty > 0 ? Ui.Gil(it.AvgSale) : "–", rightAlign: true);
+                TableCell(it.BoughtQty > 0 ? Ui.Gil(it.AvgBuy) : "–", rightAlign: true);
             }
             ImGui.EndTable();
         }
@@ -994,21 +1691,58 @@ public sealed class MainWindow : Window
 
     private void DrawSettings()
     {
-        var s = ImGuiHelpers.GlobalScale;
+        (string Key, string Label, Action Draw)[] sections =
+        [
+            ("section.chars", L.T("section.chars"), DrawCharacterSettings),
+            ("section.data", L.T("section.data"), DrawDataSettings),
+            ("section.detection", L.T("section.detection"), DrawDetectionSettings),
+            ("section.language", L.T("section.language"), DrawLanguageSettings),
+            ("section.market", L.T("settings.nav.market"), DrawMarketSettings),
+            ("section.tooltip", L.T("settings.nav.tooltip"), DrawTooltipSettings),
+            ("section.paths", L.T("settings.nav.storage"), DrawStorageSettings),
+            ("section.tracking", L.T("section.tracking"), DrawTrackingSettings),
+            ("section.debug", L.T("section.debug"), DrawTroubleshootingSettings),
+        ];
+        Array.Sort(sections, (a, b) => L.Culture.CompareInfo.Compare(a.Label, b.Label));
 
-        // Sprache
-        ImGui.TextColored(Ui.Accent, L.T("section.language"));
+        var scale = ImGuiHelpers.GlobalScale;
+        var width = Math.Min(sections.Max(section => ImGui.CalcTextSize(section.Label).X) + 32 * scale,
+            ImGui.GetContentRegionAvail().X * 0.35f);
+        var nextSection = settingsSection;
+        if (ImGui.BeginChild("##settings_nav", new Vector2(width, 0), true))
+        {
+            foreach (var section in sections)
+                if (ImGui.Selectable($"{section.Label}###{section.Key}", section.Key == settingsSection))
+                    nextSection = section.Key;
+        }
+        ImGui.EndChild();
+
+        ImGui.SameLine();
+        var current = sections.First(section => section.Key == settingsSection);
+        if (ImGui.BeginChild($"##settings_{current.Key}", Vector2.Zero, true))
+        {
+            ImGui.TextColored(Ui.Accent, L.T(current.Key));
+            ImGui.Separator();
+            ImGui.Spacing();
+            current.Draw();
+        }
+        ImGui.EndChild();
+        settingsSection = nextSection;
+    }
+
+    private void DrawLanguageSettings()
+    {
         var langItems = new[] { L.T("lang.auto"), "English", "Deutsch", "Français" };
         var lang = Math.Clamp(config.Language, 0, 3);
-        if (Combo("##gl_lang", 320 * s, langItems, ref lang))
+        if (Combo("##gl_lang", Math.Min(320 * ImGuiHelpers.GlobalScale, ImGui.GetContentRegionAvail().X), langItems, ref lang))
         {
             config.Language = lang;
             config.Save();
         }
+    }
 
-        // Erkennung
-        ImGui.Spacing();
-        ImGui.TextColored(Ui.Accent, L.T("section.detection"));
+    private void DrawDetectionSettings()
+    {
         var track = config.TrackChatSales;
         if (ImGui.Checkbox(L.T("chk.chat"), ref track))
         {
@@ -1016,21 +1750,14 @@ public sealed class MainWindow : Window
             config.Save();
         }
 
-        ImGui.SetNextItemWidth(420 * s);
+        TextDimWrapped(L.T("kw.sale"));
+        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
         ImGui.InputText("##gl_kwsale", ref kwSale, 256);
         if (ImGui.IsItemDeactivatedAfterEdit()) { config.SaleKeywords = kwSale; config.Save(); }
-        ImGui.SameLine();
-        ImGui.TextColored(Ui.Dim, L.T("kw.sale"));
+    }
 
-        ImGui.SetNextItemWidth(420 * s);
-        ImGui.InputText("##gl_kwbuy", ref kwBuy, 256);
-        if (ImGui.IsItemDeactivatedAfterEdit()) { config.PurchaseKeywords = kwBuy; config.Save(); }
-        ImGui.SameLine();
-        ImGui.TextColored(Ui.Dim, L.T("kw.buy"));
-
-        // Tracking
-        ImGui.Spacing();
-        ImGui.TextColored(Ui.Accent, L.T("section.tracking"));
+    private void DrawTrackingSettings()
+    {
         var npc = config.TrackNpcShop;
         if (ImGui.Checkbox(L.T("chk.npc"), ref npc))
         {
@@ -1062,7 +1789,7 @@ public sealed class MainWindow : Window
             config.Save();
         }
         var interval = config.SnapshotIntervalSeconds;
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("slider.gilInterval");
         if (ImGui.SliderInt(L.T("slider.gilInterval"), ref interval, 5, 300))
         {
             config.SnapshotIntervalSeconds = interval;
@@ -1076,29 +1803,27 @@ public sealed class MainWindow : Window
         }
         var thin = config.ThinAfterDays;
         ImGui.BeginDisabled(!config.ThinHistory);
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("slider.thin");
         if (ImGui.SliderInt(L.T("slider.thin"), ref thin, 7, 365))
         {
             config.ThinAfterDays = thin;
             config.Save();
         }
         ImGui.EndDisabled();
-        ImGui.TextColored(Ui.Dim, L.T("thin.help"));
+        TextDimWrapped(L.T("thin.help"));
+    }
 
-        // Speicherorte
-        ImGui.Spacing();
-        ImGui.TextColored(Ui.Accent, L.T("section.paths"));
+    private void DrawStorageSettings()
+    {
         ImGui.TextWrapped(L.T("paths.help"));
 
-        ImGui.SetNextItemWidth(520 * s);
+        TextDimWrapped(L.T("paths.data"));
+        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
         ImGui.InputText("##gl_pdata", ref pathData, 500);
-        ImGui.SameLine();
-        ImGui.TextColored(Ui.Dim, L.T("paths.data"));
 
-        ImGui.SetNextItemWidth(520 * s);
+        TextDimWrapped(L.T("paths.export"));
+        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
         ImGui.InputText("##gl_pexport", ref pathExport, 500);
-        ImGui.SameLine();
-        ImGui.TextColored(Ui.Dim, L.T("paths.export"));
 
         if (ImGui.Button(L.T("paths.apply") + "##gl_papply")) ApplyPaths();
         ImGui.SameLine();
@@ -1108,34 +1833,39 @@ public sealed class MainWindow : Window
             pathExport = "";
             ApplyPaths();
         }
-        if (pathInfo.Length > 0) ImGui.TextColored(pathOk ? Ui.Good : Ui.Bad, pathInfo);
-        ImGui.TextColored(Ui.Dim, L.F("paths.current", ledger.DataDir));
-        ImGui.TextColored(Ui.Dim, L.F("paths.exports", ledger.ExportDir));
+        if (pathInfo.Length > 0)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, pathOk ? Ui.Good : Ui.Bad);
+            ImGui.TextWrapped(pathInfo);
+            ImGui.PopStyleColor();
+        }
+        TextDimWrapped(L.F("paths.current", ledger.DataDir));
+        TextDimWrapped(L.F("paths.exports", ledger.ExportDir));
 
         var saveMin = config.SaveIntervalMinutes;
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("slider.save");
         if (ImGui.SliderInt(L.T("slider.save"), ref saveMin, 1, 60))
         {
             config.SaveIntervalMinutes = saveMin;
             ledger.SaveIntervalMinutes = saveMin;
             config.Save();
         }
-        ImGui.TextColored(Ui.Dim, L.T("save.help"));
+        TextDimWrapped(L.T("save.help"));
+    }
 
-        // Marktdaten & eigene Speicherorte
-        ImGui.Spacing();
-        ImGui.TextColored(Ui.Accent, L.T("section.market"));
+    private void DrawMarketSettings()
+    {
         ImGui.TextWrapped(L.T("market.help"));
 
         var pcOn = config.PriceCacheEnabled;
         if (ImGui.Checkbox(L.T("cache.enable") + "##gl_pcon", ref pcOn)) { config.PriceCacheEnabled = pcOn; config.Save(); }
-        ImGui.TextColored(Ui.Dim, L.T("cache.help"));
+        TextDimWrapped(L.T("cache.help"));
         var pcDays = config.PriceCacheDays;
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("cache.days");
         if (ImGui.SliderInt(L.T("cache.days") + "##gl_pcd", ref pcDays, 1, 90)) { config.PriceCacheDays = pcDays; config.Save(); }
         StorePathRow("gl_pcpath", L.T("cache.path"), ref pathPrice, ref pricePathInfo, ref pricePathOk,
             dir => { var ok = prices.Store.SetDir(dir, out var err); if (ok) { config.PriceCacheDirectory = dir.Trim(); config.Save(); } return (ok, err); });
-        ImGui.TextColored(Ui.Dim, L.F("cache.info", prices.Count.ToString(), prices.Store.FilePath));
+        TextDimWrapped(L.F("cache.info", prices.Count.ToString(), prices.Store.FilePath));
         if (ImGui.Button(L.T("cache.clear") + "##gl_pcclear")) prices.Clear();
 
         ImGui.Spacing();
@@ -1148,22 +1878,23 @@ public sealed class MainWindow : Window
         ImGui.TextWrapped(L.T("local.tip"));
         ImGui.PopStyleColor();
         var lmDays = config.LocalMarketDays;
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("local.days");
         if (ImGui.SliderInt(L.T("local.days") + "##gl_lmd", ref lmDays, 1, 90)) { config.LocalMarketDays = lmDays; config.Save(); }
         StorePathRow("gl_lmpath", L.T("local.path"), ref pathLocal, ref localPathInfo, ref localPathOk,
             dir => { var ok = local.Store.SetDir(dir, out var err); if (ok) { config.LocalMarketDirectory = dir.Trim(); config.Save(); } return (ok, err); });
-        ImGui.TextColored(Ui.Dim, L.F("local.info", local.Count.ToString(), local.Store.FilePath));
-        if (config.LocalMarketEnabled) ImGui.TextColored(Ui.Dim, L.F("local.status", MarketReader.Status));
+        TextDimWrapped(L.F("local.info", local.Count.ToString(), local.Store.FilePath));
+        if (config.LocalMarketEnabled) TextDimWrapped(L.F("local.status", MarketReader.Status));
         if (ImGui.Button(L.T("local.clear") + "##gl_lmclear")) local.Clear();
         if (ImGui.CollapsingHeader(L.T("local.debug") + "###gl_lmdebug"))
         {
             foreach (var line in MarketReader.DebugLines)
-                ImGui.TextColored(Ui.Dim, line);
+                TextDimWrapped(line);
         }
+    }
 
-        // Tooltip
-        ImGui.Spacing();
-        ImGui.TextColored(Ui.Accent, L.T("section.tooltip"));
+    private void DrawTooltipSettings()
+    {
+        var s = ImGuiHelpers.GlobalScale;
         var showTip = config.ShowMarketTooltip;
         if (ImGui.Checkbox(L.T("chk.tooltip"), ref showTip))
         {
@@ -1175,19 +1906,17 @@ public sealed class MainWindow : Window
         var homeItems = new List<string> { L.T("home.auto") };
         homeItems.AddRange(worldNames.Select(Worlds.Label));
         var homeIdx = string.IsNullOrWhiteSpace(config.HomeWorld) ? 0 : worldNames.FindIndex(w => string.Equals(w, config.HomeWorld, StringComparison.OrdinalIgnoreCase)) + 1;
-        ImGui.TextColored(Ui.Dim, L.T("home.label"));
-        ImGui.SameLine();
+        TextDimWrapped(L.T("home.label"));
         if (Combo("##gl_home", 300 * s, homeItems, ref homeIdx))
         {
             config.HomeWorld = homeIdx <= 0 ? "" : worldNames[homeIdx - 1];
             config.Save();
         }
-        ImGui.TextColored(Ui.Dim, L.T("home.help"));
+        TextDimWrapped(L.T("home.help"));
 
         var scopeItems = new[] { L.T("scope.world"), L.T("scope.dc"), L.T("scope.eu"), L.T("scope.custom") };
         var scopeMode = Math.Clamp(config.TooltipScopeMode, 0, 3);
-        ImGui.TextColored(Ui.Dim, L.T("scope.label"));
-        ImGui.SameLine();
+        TextDimWrapped(L.T("scope.label"));
         if (Combo("##gl_scope", 260 * s, scopeItems, ref scopeMode))
         {
             config.TooltipScopeMode = scopeMode;
@@ -1195,15 +1924,14 @@ public sealed class MainWindow : Window
         }
         if (scopeMode == 3)
         {
-            ImGui.SetNextItemWidth(260 * s);
+            ImGui.SetNextItemWidth(Math.Min(260 * s, ImGui.GetContentRegionAvail().X));
             ImGui.InputText("##gl_scopecustom", ref scopeCustom, 64);
             if (ImGui.IsItemDeactivatedAfterEdit())
             {
                 config.TooltipCustomScope = scopeCustom.Trim();
                 config.Save();
             }
-            ImGui.SameLine();
-            ImGui.TextColored(Ui.Dim, L.T("scope.customHelp"));
+            TextDimWrapped(L.T("scope.customHelp"));
         }
         var compare = config.TooltipCompareHome;
         if (ImGui.Checkbox(L.T("chk.compare"), ref compare))
@@ -1212,7 +1940,7 @@ public sealed class MainWindow : Window
             config.Save();
         }
         var tipScale = config.TooltipScale;
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("slider.tipScale");
         if (ImGui.SliderFloat(L.T("slider.tipScale"), ref tipScale, 0.6f, 2.0f, "%.2f"))
         {
             config.TooltipScale = tipScale;
@@ -1231,40 +1959,46 @@ public sealed class MainWindow : Window
             config.Save();
         }
         var hideKey = config.TooltipHideKey;
-        ImGui.TextColored(Ui.Dim, L.T("tip.hideKey"));
-        ImGui.SameLine();
-        if (Combo("##gl_hidekey", 200 * s, new List<string> { L.T("hide.off"), "Alt", L.T("hide.ctrl"), L.T("hide.shift"), L.T("hide.ctrlShift") }, ref hideKey))
+        TextDimWrapped(L.T("tip.hideKey"));
+        if (Combo("##gl_hidekey", Math.Min(200 * s, ImGui.GetContentRegionAvail().X), new List<string> { L.T("hide.off"), "Alt", L.T("hide.ctrl"), L.T("hide.shift"), L.T("hide.ctrlShift") }, ref hideKey))
         {
             config.TooltipHideKey = hideKey;
             config.Save();
         }
-        ImGui.TextColored(Ui.Dim, L.T("tip.hideKeyHelp"));
+        TextDimWrapped(L.T("tip.hideKeyHelp"));
         var delay = config.TooltipDelayMs;
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("slider.delay");
         if (ImGui.SliderInt(L.T("slider.delay"), ref delay, 0, 1000))
         {
             config.TooltipDelayMs = delay;
             config.Save();
         }
         var ox = config.TooltipOffsetX;
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("slider.offx");
         if (ImGui.SliderFloat(L.T("slider.offx"), ref ox, -400f, 400f))
         {
             config.TooltipOffsetX = ox;
             config.Save();
         }
         var oy = config.TooltipOffsetY;
-        ImGui.SetNextItemWidth(260 * s);
+        SetSettingsSliderWidth("slider.offy");
         if (ImGui.SliderFloat(L.T("slider.offy"), ref oy, -400f, 400f))
         {
             config.TooltipOffsetY = oy;
             config.Save();
         }
-        ImGui.TextColored(Ui.Dim, L.T("tip.help"));
+        TextDimWrapped(L.T("tip.help"));
+    }
 
-        // Daten
-        ImGui.Spacing();
-        ImGui.TextColored(Ui.Accent, L.T("section.data"));
+    private static void SetSettingsSliderWidth(string labelKey)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var available = ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize(L.T(labelKey)).X - ImGui.GetStyle().ItemInnerSpacing.X;
+        ImGui.SetNextItemWidth(Math.Clamp(available, 80 * scale, 260 * scale));
+    }
+
+    private void DrawDataSettings()
+    {
         if (ImGui.Button(L.T("btn.export") + "##gl_export"))
         {
             try { exportInfo = L.F("export.saved", ledger.ExportCsv(SelectedChar())); }
@@ -1272,10 +2006,28 @@ public sealed class MainWindow : Window
         }
         if (exportInfo.Length > 0) ImGui.TextWrapped(exportInfo);
 
-        // Charaktere entfernen
         ImGui.Spacing();
-        ImGui.TextColored(Ui.Accent, L.T("section.chars"));
-        ImGui.TextColored(Ui.Dim, L.T("chars.help"));
+        var protect = config.KeepSalesForever;
+        if (ImGui.Checkbox(L.T("chk.protect"), ref protect))
+        {
+            config.KeepSalesForever = protect;
+            ledger.ProtectSales = protect;
+            config.Save();
+        }
+        TextDimWrapped(L.T("protect.help"));
+
+        ImGui.Spacing();
+        ImGui.BeginDisabled(ledger.ProtectSales);
+        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.55f, 0.18f, 0.18f, 1f));
+        if (ImGui.Button(L.T("btn.deleteAll") + "##gl_delall") && ImGui.GetIO().KeyCtrl) ledger.ClearAll();
+        ImGui.PopStyleColor();
+        ImGui.EndDisabled();
+        if (!ledger.ProtectSales && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("deleteAll.tip"));
+    }
+
+    private void DrawCharacterSettings()
+    {
+        TextDimWrapped(L.T("chars.help"));
         var known = ledger.Characters();
         var current = tracker.CharacterKey;
         string? removeChar = null;
@@ -1302,28 +2054,10 @@ public sealed class MainWindow : Window
                 if (charFilter == removeChar) charFilter = null;
             }
         }
+    }
 
-        ImGui.Spacing();
-        var protect = config.KeepSalesForever;
-        if (ImGui.Checkbox(L.T("chk.protect"), ref protect))
-        {
-            config.KeepSalesForever = protect;
-            ledger.ProtectSales = protect;
-            config.Save();
-        }
-        ImGui.TextColored(Ui.Dim, L.T("protect.help"));
-
-        ImGui.Spacing();
-        ImGui.BeginDisabled(ledger.ProtectSales);
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.55f, 0.18f, 0.18f, 1f));
-        if (ImGui.Button(L.T("btn.deleteAll") + "##gl_delall") && ImGui.GetIO().KeyCtrl) ledger.ClearAll();
-        ImGui.PopStyleColor();
-        ImGui.EndDisabled();
-        if (!ledger.ProtectSales && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("deleteAll.tip"));
-
-        // Fehlersuche
-        ImGui.Spacing();
-        ImGui.TextColored(Ui.Accent, L.T("section.debug"));
+    private void DrawTroubleshootingSettings()
+    {
         var debug = config.DebugChat;
         if (ImGui.Checkbox(L.T("chk.debug"), ref debug))
         {
@@ -1331,13 +2065,42 @@ public sealed class MainWindow : Window
             config.Save();
         }
         ImGui.TextWrapped(L.T("debug.help"));
-        ImGui.TextColored(Ui.Dim, L.F("chat.status", chat.Status));
-        if (config.DebugChat) ImGui.TextColored(Ui.Dim, L.T("debug.gameTip") + " " + ItemTooltip.GameTooltipDebug);
+        TextDimWrapped(L.F("chat.status", chat.Status));
+        if (config.DebugChat) TextDimWrapped(L.T("debug.gameTip") + " " + ItemTooltip.GameTooltipDebug);
+
+        ImGui.Spacing();
+        var capture = tracker.PurchaseCaptureStatus();
+        if (capture.Active)
+        {
+            if (ImGui.Button(L.T("purchaseCapture.stop"))) tracker.StopPurchaseCapture();
+        }
+        else if (ImGui.Button(L.T("purchaseCapture.start")))
+        {
+            tracker.StartPurchaseCapture();
+        }
+        if (!capture.Active)
+        {
+            if (ImGui.Button(L.T("retmarket.capture"))) tracker.StartPurchaseCapture(retainers: true);
+        }
+
+        capture = tracker.PurchaseCaptureStatus();
+        ImGui.BeginDisabled(capture.Count == 0);
+        if (ImGui.Button(L.T("purchaseCapture.copy"))) ImGui.SetClipboardText(tracker.CopyPurchaseCapture());
+        ImGui.EndDisabled();
+        TextDimWrapped(L.F(capture.Active ? "purchaseCapture.active" : "purchaseCapture.count", capture.Count));
+        TextDimWrapped(L.T("purchaseCapture.help"));
+        TextDimWrapped(L.T("retmarket.captureHelp"));
+        var unmatchedPurchases = ledger.UnresolvedPurchases();
+        ImGui.BeginDisabled(unmatchedPurchases.Count == 0);
+        if (ImGui.Button(L.T("purchaseCapture.unmatched")))
+            ImGui.SetClipboardText(string.Join("\n", unmatchedPurchases.Select(e =>
+                $"{e.TimeUtc:O} {e.Character} {e.Source} {e.Quantity} × {e.ItemName} (#{e.ItemId})")));
+        ImGui.EndDisabled();
 
         if (config.DebugChat)
         {
             foreach (var line in chat.Recent())
-                ImGui.TextColored(Ui.Dim, line);
+                TextDimWrapped(line);
 
             ImGui.Spacing();
             ImGui.TextColored(Ui.Accent, L.T("debug.gil"));
