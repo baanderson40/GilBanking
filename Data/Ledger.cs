@@ -345,7 +345,7 @@ public sealed class Ledger
                         ((existing.ItemId == 0 || e.ItemId == 0) && e.ItemName.Length > 0 &&
                          string.Equals(existing.ItemName, e.ItemName, StringComparison.OrdinalIgnoreCase))) &&
                     existing.IsHq == e.IsHq && existing.Quantity == e.Quantity &&
-                    (e.TimeUtc - existing.TimeUtc).Duration() <= TimeSpan.FromSeconds(3) &&
+                    (e.TimeUtc - (existing.RetainerNoticeTimeUtc ?? existing.TimeUtc)).Duration() <= TimeSpan.FromSeconds(3) &&
                     existing.ReportedSaleGil is long other &&
                     (existing.RetainerSaleLogId != 0
                         ? reported >= other && other >= reported * 0.95m
@@ -356,6 +356,8 @@ public sealed class Ledger
                     var notice = e.RetainerSaleLogId == 0 ? e : counterpart;
                     e.Id = counterpart.Id;
                     e.TimeUtc = counterpart.TimeUtc < e.TimeUtc ? counterpart.TimeUtc : e.TimeUtc;
+                    e.RetainerNoticeTimeUtc = counterpart.RetainerNoticeTimeUtc;
+                    if (e.RetainerNoticeTimeUtc.HasValue) e.TimeUtc = counterpart.TimeUtc;
                     e.Paired = true;
                     e.Retainer = counterpart.Retainer;
                     e.ItemId = net.ItemId;
@@ -443,12 +445,19 @@ public sealed class Ledger
             if (retainerReconcileAfter is not { } due || now < due) return;
             retainerReconcileAfter = null;
 
+            RetrySavedListingMatches();
             var payouts = Data.Entries.Where(e => e.Source == EntrySources.Retainer && SpecialItems.IsRetainerLump(e.ItemName) &&
                 (e.PossibleDuplicatePayout || e.TimeUtc >= now - RetainerMatchWindow)).ToList();
             var notices = Data.Entries.Where(e => e.Source == EntrySources.Retainer && e.ReportedSaleGil > 0 && e.Retainer.Length == 0)
                 .OrderBy(e => e.TimeUtc).ToList();
             var matches = payouts.Select(p =>
             {
+                if (p.MatchingDetails is { } details)
+                {
+                    var listingSales = RetainerSaleMatch.Find(details.Candidates.ToList(), details.ComparedGil, out var listingAmbiguous);
+                    if (listingSales.Count > 0 || listingAmbiguous)
+                        return (Payout: p, Sales: new List<LedgerEntry>(), Rate: 0, Ambiguous: true);
+                }
                 var sales = MatchRetainerPayout(p, notices, out var rate, out var ambiguous);
                 return (Payout: p, Sales: sales, Rate: rate, Ambiguous: ambiguous);
             }).ToList();
@@ -698,8 +707,6 @@ public sealed class Ledger
             else missing.Add(listing);
         }
 
-        var entries = Data.Entries.Where(e => e.Source == EntrySources.Retainer && e.Character == next.Character &&
-            ((e.TimeUtc > previous.TimeUtc && e.TimeUtc <= next.TimeUtc) || payouts.Any(p => IsPayoutNotice(p, e)))).ToList();
         // A new or repriced listing of the same item cannot reliably be distinguished from a sale and relist.
         var exclusions = knownExclusions?.ToList() ?? [];
         exclusions.AddRange(missing.Where(l => remaining.Any(r => r.ItemId == l.ItemId && r.IsHq == l.IsHq))
@@ -707,11 +714,37 @@ public sealed class Ledger
         missing.RemoveAll(l => exclusions.Any(e => e.Listing == l));
         var total = payouts.Sum(e => e.TotalGil);
         details = new RetainerMatchingDetails(previous.TimeUtc, next.TimeUtc, total, missing.ToArray(), exclusions.ToArray());
-        var sales = RetainerSaleMatch.Find(missing, total, out var ambiguous);
+        return ApplyListingSales(next.Character, next.Retainer, payouts, details);
+    }
+
+    private void RetrySavedListingMatches()
+    {
+        // Persisted diagnostics contain the exact pre/post listing comparison, even after later scans.
+        var groups = Data.Entries.Where(e => e.Source == EntrySources.Retainer && SpecialItems.IsRetainerLump(e.ItemName) &&
+            e.PayoutStatus == RetainerPayoutStatus.Ambiguous && e.MatchingDetails != null)
+            .GroupBy(e => (e.Character, e.Retainer, e.MatchingDetails!.BeforeUtc, e.MatchingDetails.AfterUtc,
+                e.MatchingDetails.ComparedGil)).OrderBy(g => g.Key.AfterUtc).ToList();
+        foreach (var group in groups)
+        {
+            var details = group.First().MatchingDetails!;
+            if (group.Sum(e => e.TotalGil) == details.ComparedGil &&
+                group.All(e => e.MatchingDetails!.Candidates.SequenceEqual(details.Candidates)))
+                ApplyListingSales(group.Key.Character, group.Key.Retainer, group.ToList(), details);
+        }
+    }
+
+    private RetainerPayoutStatus ApplyListingSales(string character, string retainer, List<LedgerEntry> payouts,
+        RetainerMatchingDetails details)
+    {
+        var sales = RetainerSaleMatch.Find(details.Candidates.ToList(), details.ComparedGil, out var ambiguous);
         if (sales.Count == 0) return ambiguous ? RetainerPayoutStatus.Ambiguous : RetainerPayoutStatus.NoMatch;
 
-        var notices = entries.Where(e => e.ReportedSaleGil.HasValue && (e.Retainer.Length == 0 || e.Retainer == next.Retainer) &&
-            missing.Any(l => l.ItemId == e.ItemId && l.IsHq == e.IsHq)).ToList();
+        var notices = Data.Entries.Where(e => e.Source == EntrySources.Retainer && e.Character == character &&
+            (e.ReportedSaleGil.HasValue || e.ListingGrossGil.HasValue) &&
+            (e.Retainer.Length == 0 || e.Retainer == retainer || e.RetainerNoticeTimeUtc.HasValue) &&
+            (((e.RetainerNoticeTimeUtc ?? e.TimeUtc) > details.BeforeUtc &&
+              (e.RetainerNoticeTimeUtc ?? e.TimeUtc) <= details.AfterUtc) || payouts.Any(p => IsPayoutNotice(p, e))) &&
+            sales.Any(s => s.Listing.ItemId == e.ItemId && s.Listing.IsHq == e.IsHq)).ToList();
         var consumed = new List<LedgerEntry>();
         var itemized = new List<LedgerEntry>();
         foreach (var sale in sales)
@@ -719,19 +752,23 @@ public sealed class Ledger
             var listing = sale.Listing;
             var gross = listing.UnitPrice * listing.Quantity;
             var matches = notices.Where(e => e.ItemId == listing.ItemId && e.IsHq == listing.IsHq &&
-                e.Quantity == listing.Quantity && (e.ReportedSaleGil == gross || e.ReportedSaleGil == sale.Net)).ToList();
-            if (matches.Count > 1) return RetainerPayoutStatus.Ambiguous;
-            var notice = matches.SingleOrDefault();
-            if (notice != null)
-            {
-                if (notice.Retainer.Length > 0 || consumed.Contains(notice)) return RetainerPayoutStatus.Ambiguous;
-                consumed.Add(notice);
-            }
+                e.Quantity == listing.Quantity && (e.TotalGil == sale.Net ||
+                    (e.RetainerSaleLogId == 0 && e.ReportedSaleGil == gross))).ToList();
+            if (matches.Any(e => e.Retainer == retainer)) return RetainerPayoutStatus.Ambiguous;
+            var free = matches.Where(e => e.Retainer.Length == 0 && !consumed.Contains(e)).OrderBy(e => e.TimeUtc).ToList();
+            var notice = free.FirstOrDefault();
+            // Identical notices are interchangeable as evidence, but their timestamps do not identify a retainer.
+            var uncertainTime = notice != null && matches.Count > 1;
+            if (uncertainTime && matches.Any(e => e.TotalGil != notice!.TotalGil ||
+                e.ReportedSaleGil != notice.ReportedSaleGil || e.RetainerSaleLogId != notice.RetainerSaleLogId))
+                return RetainerPayoutStatus.Ambiguous;
+            if (notice != null) consumed.Add(notice);
 
             itemized.Add(new LedgerEntry
             {
                 Id = notice?.Id ?? Guid.NewGuid(),
-                TimeUtc = notice?.TimeUtc ?? next.TimeUtc,
+                TimeUtc = uncertainTime ? payouts.Max(p => p.TimeUtc) : notice?.TimeUtc ?? details.AfterUtc,
+                RetainerNoticeTimeUtc = uncertainTime ? notice!.TimeUtc : null,
                 Kind = EntryKind.Sale,
                 ItemId = listing.ItemId,
                 ItemName = notice?.ItemName ?? Items.NameOf(listing.ItemId),
@@ -743,14 +780,12 @@ public sealed class Ledger
                 Paired = notice?.Paired ?? false,
                 ListingGrossGil = notice == null ? gross : null,
                 RetainerBalanceBeforeUtc = payouts.Min(p => p.RetainerBalanceBeforeUtc),
-                Character = next.Character,
+                Character = character,
                 Source = EntrySources.Retainer,
-                Retainer = next.Retainer,
+                Retainer = retainer,
             });
         }
 
-        // Don't attribute a balance increase if another notice could already account for it.
-        if (consumed.Count != notices.Count) return RetainerPayoutStatus.Ambiguous;
         ReplaceEntries(payouts.Concat(consumed), itemized);
         return RetainerPayoutStatus.Unknown;
     }
@@ -961,11 +996,11 @@ public sealed class Ledger
                                            && (character == null || e.Character == character));
     }
 
-    internal bool TryEditOtherExpenseDetails(Guid id, string note)
+    internal bool TryEditOtherGilDetails(Guid id, string note)
     {
         lock (sync)
         {
-            var index = Data.Entries.FindIndex(e => e.Id == id && e.Source == EntrySources.Other && e.Kind == EntryKind.Purchase);
+            var index = Data.Entries.FindIndex(e => e.Id == id && e.Source == EntrySources.Other);
             if (index < 0) return false;
             var entry = Data.Entries[index];
             var trimmed = note.Trim();

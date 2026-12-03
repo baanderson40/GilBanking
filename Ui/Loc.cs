@@ -236,7 +236,7 @@ internal static class L
         ["exp.editDetails"] = A("Edit details", "Details bearbeiten", "Modifier les détails"),
         ["exp.saveDetails"] = A("Save details", "Details speichern", "Enregistrer les détails"),
         ["exp.detailsHint"] = A("Right-click to edit details.", "Rechtsklick zum Bearbeiten der Details.", "Clic droit pour modifier les détails."),
-        ["exp.detailsMissing"] = A("This expense is no longer available.", "Diese Ausgabe ist nicht mehr vorhanden.", "Cette dépense n’est plus disponible."),
+        ["exp.detailsMissing"] = A("This entry is no longer available.", "Dieser Eintrag ist nicht mehr vorhanden.", "Cette entrée n’est plus disponible."),
         ["exp.cardRepair"] = A("Repairs", "Reparaturen", "Réparations"),
         ["exp.cardTeleport"] = A("Teleports", "Teleports", "Téléportations"),
         ["exp.cardOut"] = A("Other expenses", "Sonstige Ausgaben", "Autres dépenses"),

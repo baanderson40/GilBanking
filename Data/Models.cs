@@ -50,6 +50,9 @@ public sealed class LedgerEntry
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTime? RetainerBalanceBeforeUtc { get; set; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? RetainerNoticeTimeUtc { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool PossibleDuplicatePayout { get; set; }
 

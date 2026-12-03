@@ -522,7 +522,7 @@ public sealed class MainWindow : Window
                 e.ListingGrossGil is long gross ? L.F("retmarket.askingTotal", Ui.Gil(gross)) : null);
             MarketCell(retainer.Length == 0 ? "–" : retainer, detail: e.Character);
             MarketCell(WorldOf(e.Character));
-            MarketCell(time, Ui.Dim, evidence is 2 or 3 ? L.F("retmarket.detected", time) : null);
+            MarketCell(time, Ui.Dim, evidence is 2 or 3 || e.RetainerNoticeTimeUtc.HasValue ? L.F("retmarket.detected", time) : null);
             MarketCell(L.T(evidence switch
             {
                 1 => "retmarket.notice", 2 => "retmarket.inferred", 3 => "retmarket.unitemized",
@@ -1538,7 +1538,7 @@ public sealed class MainWindow : Window
                 ImGui.TableNextColumn();
                 ImGui.TextColored(income ? Ui.Good : Ui.Bad, (income ? "+" : "-") + Ui.Gil(e.TotalGil));
                 ImGui.TableNextColumn();
-                if (!income && e.Source == EntrySources.Other)
+                if (e.Source == EntrySources.Other)
                 {
                     // Give blank notes a full-width hover target too. Draw the note as plain text, not an ImGui label.
                     var position = ImGui.GetCursorScreenPos();
@@ -1596,7 +1596,7 @@ public sealed class MainWindow : Window
 
         if (ImGui.Button(L.T("exp.saveDetails")) && expenseDetailsId is Guid id)
         {
-            expenseDetailsSaveFailed = !ledger.TryEditOtherExpenseDetails(id, expenseDetailsDraft);
+            expenseDetailsSaveFailed = !ledger.TryEditOtherGilDetails(id, expenseDetailsDraft);
             if (!expenseDetailsSaveFailed) ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
