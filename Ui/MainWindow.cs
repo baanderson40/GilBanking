@@ -164,7 +164,7 @@ public sealed class MainWindow : Window
         long Retainer,
         long? WalletChange,
         Totals Totals,
-        List<(DateTime Day, long Sales, long Purchases, long? WalletChange)> Daily,
+        List<(DateTime Day, long Income, long Expenses, long? WalletChange)> Daily,
         List<(DateTime T, double V)> Wealth);
 
     private sealed record RetainerEntry(string Character, string Name, long Gil, long Income, DateTime? Last);
@@ -910,14 +910,14 @@ public sealed class MainWindow : Window
                 Ui.SignColor(d.WalletChange.GetValueOrDefault()), period));
 
         var avg = totals.SaleCount > 0 ? totals.Sales / totals.SaleCount : 0;
-        Summary(new("card.revenue", Ui.Gil(totals.Sales), Ui.Good, L.F("card.salesCount", totals.SaleCount)),
-            new("card.expenses", Ui.Gil(totals.Purchases), Ui.Bad, L.F("card.purchCount", totals.PurchaseCount)),
-            new("card.recordedProfit", Ui.Signed(totals.Profit), Ui.SignColor(totals.Profit), period),
+        Summary(new("card.income", Ui.Gil(totals.Income), Ui.Good, L.F("card.transactionCount", totals.IncomeCount)),
+            new("card.expenses", Ui.Gil(totals.Expenses), Ui.Bad, L.F("card.transactionCount", totals.ExpenseCount)),
+            new("card.recordedNet", Ui.Signed(totals.Net), Ui.SignColor(totals.Net), period),
             new("card.avg", Ui.Gil(avg), Ui.Accent));
 
         ImGui.Spacing();
         TextDimWrapped(L.F("chart.daily", period));
-        TextDimWrapped(L.T("chart.recordedProfitHelp"));
+        TextDimWrapped(L.T("chart.recordedNetHelp"));
         Ui.DailyActivityChart("##gl_bars", d.Daily, 150);
 
         ImGui.Spacing();

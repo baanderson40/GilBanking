@@ -141,9 +141,9 @@ public sealed record RetainerMarketListing(int Slot, uint ItemId, bool IsHq, int
 public sealed record RetainerMarketSnapshot(ulong CharacterId, ulong RetainerId, string Character, string Retainer,
     string World, DateTime TimeUtc, long Gil, IReadOnlyList<RetainerMarketListing> Listings);
 
-public readonly record struct Totals(long Sales, long Purchases, int SaleCount, int PurchaseCount)
+public readonly record struct Totals(long Income, long Expenses, int IncomeCount, int ExpenseCount, long Sales, int SaleCount)
 {
-    public long Profit => Sales - Purchases;
+    public long Net => Income - Expenses;
 }
 
 public sealed class ItemStat

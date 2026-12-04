@@ -195,11 +195,11 @@ internal static class Ui
     }
 
     public static void DailyActivityChart(string id,
-        IReadOnlyList<(DateTime Day, long Sales, long Purchases, long? WalletChange)> days, float height)
+        IReadOnlyList<(DateTime Day, long Income, long Expenses, long? WalletChange)> days, float height)
     {
-        ImGui.TextColored(Bad, L.T("chart.loss"));
+        ImGui.TextColored(Bad, L.T("chart.negativeNet"));
         ImGui.SameLine();
-        ImGui.TextColored(Good, L.T("card.recordedProfit"));
+        ImGui.TextColored(Good, L.T("chart.positiveNet"));
         ImGui.SameLine();
         ImGui.TextColored(Gold, L.T("card.walletChange"));
 
@@ -211,7 +211,7 @@ internal static class Ui
         dl.AddRectFilled(p0, p0 + size, U(CardBg), 8 * s);
         ImGui.InvisibleButton(id, size);
 
-        if (days.Count == 0 || days.All(d => d.Sales == 0 && d.Purchases == 0 && !d.WalletChange.HasValue))
+        if (days.Count == 0 || days.All(d => d.Income == 0 && d.Expenses == 0 && !d.WalletChange.HasValue))
         {
             dl.AddText(p0 + new Vector2(14 * s, size.Y / 2 - 8 * s), U(Dim), L.T("chart.noActivity"));
             return;
@@ -220,8 +220,8 @@ internal static class Ui
         var plot0 = p0 + new Vector2(66 * s, 14 * s);
         var plot1 = p0 + size - new Vector2(16 * s, 26 * s);
 
-        var max = Math.Max(0, days.Max(d => Math.Max(d.Sales - d.Purchases, d.WalletChange ?? 0)));
-        var min = Math.Min(0, days.Min(d => Math.Min(d.Sales - d.Purchases, d.WalletChange ?? 0)));
+        var max = Math.Max(0, days.Max(d => Math.Max(d.Income - d.Expenses, d.WalletChange ?? 0)));
+        var min = Math.Min(0, days.Min(d => Math.Min(d.Income - d.Expenses, d.WalletChange ?? 0)));
         if (min == max) max = 1;
         var range = max - min;
         float Y(long value) => (float)(plot1.Y - (double)(value - min) / range * (plot1.Y - plot0.Y));
@@ -253,8 +253,8 @@ internal static class Ui
         {
             var day = days[i];
             var x = plot0.X + slot * (i + 0.5f);
-            var profit = day.Sales - day.Purchases;
-            DrawBar(x - barW / 2, profit, profit < 0 ? Bad : Good, hovered == i);
+            var net = day.Income - day.Expenses;
+            DrawBar(x - barW / 2, net, net < 0 ? Bad : Good, hovered == i);
             if (i % labelInterval == 0)
             {
                 var label = day.Day.ToString(DatePattern, CultureInfo.InvariantCulture);
@@ -282,7 +282,7 @@ internal static class Ui
             var d = days[hovered];
             ImGui.SetTooltip(L.F("bar.tip",
                 $"{d.Day.ToString("dddd", L.Culture)}, {d.Day.ToString(DatePattern, CultureInfo.InvariantCulture)}",
-                Gil(d.Sales), Gil(d.Purchases), Signed(d.Sales - d.Purchases),
+                Gil(d.Income), Gil(d.Expenses), Signed(d.Income - d.Expenses),
                 d.WalletChange is long change ? Signed(change) : L.T("chart.noWallet")));
         }
     }

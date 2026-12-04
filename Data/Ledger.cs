@@ -1066,45 +1066,61 @@ public sealed class Ledger
 
     private static bool Match(string? filter, string c) => filter == null || filter == c;
 
+    private static bool CountsInOverview(LedgerEntry entry, string? ch, DateTime fromUtc)
+        => !entry.PossibleDuplicatePayout && entry.TimeUtc >= fromUtc && Match(ch, entry.Character);
+
     public Totals GetTotals(string? ch, DateTime fromUtc)
     {
         lock (sync)
         {
-            long sales = 0, purch = 0;
-            int sc = 0, pc = 0;
+            long income = 0, expenses = 0, sales = 0;
+            int incomeCount = 0, expenseCount = 0, saleCount = 0;
             foreach (var e in Data.Entries)
             {
-                if (e.PossibleDuplicatePayout || e.TimeUtc < fromUtc || !Match(ch, e.Character) || e.Source == EntrySources.Other) continue;
-                if (e.Kind == EntryKind.Sale) { sales += e.TotalGil; sc++; }
-                else { purch += e.TotalGil; pc++; }
+                if (!CountsInOverview(e, ch, fromUtc)) continue;
+                if (e.Kind == EntryKind.Sale)
+                {
+                    income += e.TotalGil;
+                    incomeCount++;
+                    if (e.Source != EntrySources.Other)
+                    {
+                        sales += e.TotalGil;
+                        saleCount++;
+                    }
+                }
+                else
+                {
+                    expenses += e.TotalGil;
+                    expenseCount++;
+                }
             }
-            return new Totals(sales, purch, sc, pc);
+            return new Totals(income, expenses, incomeCount, expenseCount, sales, saleCount);
         }
     }
 
-    public List<(DateTime Day, long Sales, long Purchases, long? WalletChange)> GetDaily(string? ch, DateTime fromUtc)
+    public List<(DateTime Day, long Income, long Expenses, long? WalletChange)> GetDaily(string? ch, DateTime fromUtc)
     {
         lock (sync)
         {
             var today = Clock.LocalDay(DateTime.UtcNow);
             var first = fromUtc == DateTime.MinValue
-                ? Data.Entries.Where(e => Match(ch, e.Character) && e.Source != EntrySources.Other)
+                ? Data.Entries.Where(e => CountsInOverview(e, ch, fromUtc))
                     .Select(e => Clock.LocalDay(e.TimeUtc))
                     .Concat(Data.Snapshots.Where(kv => Match(ch, kv.Key) && kv.Value.Count > 0)
                         .Select(kv => Clock.LocalDay(kv.Value[0].TimeUtc)))
                     .DefaultIfEmpty(today).Min()
                 : Clock.LocalDay(fromUtc);
             var days = Math.Max(1, (today - first).Days + 1);
-            var sales = new long[days];
-            var purch = new long[days];
+            var income = new long[days];
+            var expenses = new long[days];
 
             // Ein Durchlauf über alle Einträge statt einem pro Tag.
             foreach (var e in Data.Entries)
             {
-                if (e.PossibleDuplicatePayout || e.TimeUtc < fromUtc || !Match(ch, e.Character) || e.Source == EntrySources.Other) continue;
+                if (!CountsInOverview(e, ch, fromUtc)) continue;
                 var idx = (int)(Clock.LocalDay(e.TimeUtc) - today).TotalDays + days - 1;
                 if (idx < 0 || idx >= days) continue;
-                if (e.Kind == EntryKind.Sale) sales[idx] += e.TotalGil; else purch[idx] += e.TotalGil;
+                if (e.Kind == EntryKind.Sale) income[idx] += e.TotalGil; else expenses[idx] += e.TotalGil;
             }
 
             var wallet = new long?[days];
@@ -1136,7 +1152,7 @@ public sealed class Ledger
 
             var result = new List<(DateTime, long, long, long?)>(days);
             for (var i = 0; i < days; i++)
-                result.Add((today.AddDays(i - days + 1), sales[i], purch[i], wallet[i]));
+                result.Add((today.AddDays(i - days + 1), income[i], expenses[i], wallet[i]));
             return result;
         }
     }
