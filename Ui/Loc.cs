@@ -315,10 +315,6 @@ internal static class L
         ["ret.income"] = A("Income in period: +{0} Gil", "Einnahmen im Zeitraum: +{0} Gil", "Revenus sur la période : +{0} Gil"),
         ["ret.last"] = A("Last income: {0}", "Letzte Einnahme: {0}", "Dernier revenu : {0}"),
         ["ret.none"] = A("No income recorded yet", "Noch keine Einnahmen erfasst", "Aucun revenu enregistré"),
-        ["ret.hint"] = A(
-            "Income is recorded when the game loads your retainers (open the summoning bell). The game doesn't tell which items were sold, so sales show up as one amount per retainer and visit.",
-            "Einnahmen werden erfasst, wenn das Spiel deine Retainer lädt (Rufglocke öffnen). Welche Items verkauft wurden, verrät das Spiel nicht, daher erscheint pro Retainer und Besuch ein Gesamtbetrag.",
-            "Les revenus sont enregistrés lorsque le jeu charge vos servants (ouvrir la sonnette). Le jeu n'indique pas quels objets ont été vendus : chaque servant et chaque visite donne un montant global."),
 
         // ---- Tooltip: Preisquelle ----
         ["scope.label"] = A("Price source", "Preisquelle", "Source des prix"),

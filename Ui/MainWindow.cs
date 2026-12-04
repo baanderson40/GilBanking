@@ -1010,9 +1010,6 @@ public sealed class MainWindow : Window
             Ui.RetainerCard(c.Name, ch == null ? c.Character : "", Ui.Gil(c.Gil),
                 incomeLine, c.Income > 0 ? Ui.Good : Ui.Dim, lastLine, w);
         }
-
-        ImGui.Spacing();
-        ImGui.TextWrapped(L.T("ret.hint"));
     }
 
     // ---------- Verkäufe ----------
