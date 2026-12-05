@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
@@ -27,9 +28,8 @@ public sealed class MainWindow : Window
     private string itemSearch = "";
     private int expenseType;
     private string expenseSearch = "";
-    private Guid? expenseDetailsId;
-    private string expenseDetailsDraft = "";
-    private bool expenseDetailsSaveFailed;
+    private LedgerEntry? entryToEdit;
+    private EntryEditor? entryEditor;
     private string? retainerWorld;
     private (string Character, string Retainer)? retainerFilter;
 
@@ -52,6 +52,8 @@ public sealed class MainWindow : Window
 
     // Zwischengespeicherte Auswertungen: nur bei Änderungen (Filter/Daten) oder alle paar Sekunden neu berechnet.
     private readonly Cache<OverviewData> overviewCache = new();
+    private readonly Cache<ReconcileView> reconcileCache = new();
+    private readonly Cache<ReconcileDetails> reconcileDetailsCache = new();
     private readonly Cache<List<LedgerEntry>> salesCache = new();
     private readonly Cache<List<ItemStat>> itemsCache = new();
     private readonly Cache<List<string>> charsCache = new();
@@ -71,6 +73,13 @@ public sealed class MainWindow : Window
     private readonly ColumnSort historySort = new(6, descending: true);
     private readonly ColumnSort dealsSort = new();
     private readonly ColumnSort watchSort = new();
+    private readonly ColumnSort reconcileDaysSort = new(0, descending: true);
+    private string? reconcileCharacter;
+    private (DateTime Day, long Difference)? adjustmentDraft;
+    private string adjustmentAmount = "";
+    private string adjustmentNote = "";
+    private bool adjustmentStale;
+    private LedgerEntry? adjustmentToRemove;
     private LedgerEntry? payoutToEdit;
     private bool openPayoutEditor;
     private bool payoutChanged;
@@ -82,6 +91,23 @@ public sealed class MainWindow : Window
         public bool IsHq;
         public int Quantity = 1;
         public string Net = "";
+    }
+
+    private sealed class EntryEditor(LedgerEntry entry)
+    {
+        public LedgerEntry Entry { get; } = entry;
+        public EntryFields Expected { get; } = EntryFields.From(entry);
+        public string Time = entry.TimeUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        public string Item = entry.ItemName;
+        public bool Hq = entry.IsHq;
+        public int Quantity = entry.Quantity;
+        public string Total = entry.TotalGil.ToString(CultureInfo.InvariantCulture);
+        public string Note = entry.Note ?? "";
+        public List<string> Characters = [];
+        public int Kind = (int)entry.Kind;
+        public int CharacterIndex;
+        public int SourceIndex;
+        public bool Stale;
     }
     private readonly DealScanner deals;
     private string dealsMessage = "";
@@ -166,6 +192,10 @@ public sealed class MainWindow : Window
         Totals Totals,
         List<(DateTime Day, long Income, long Expenses, long? WalletChange)> Daily,
         List<(DateTime T, double V)> Wealth);
+
+    private sealed record ReconcileView(DateTime FromUtc, List<CharacterReconciliation> Rows);
+    private sealed record ReconcileDetails(List<(DateTime Day, long Income, long Expenses, long? WalletChange)> Days,
+        List<LedgerEntry> Adjustments);
 
     private sealed record RetainerEntry(string Character, string Name, long Gil, long Income, DateTime? Last);
 
@@ -392,6 +422,7 @@ public sealed class MainWindow : Window
             ImGui.EndTabBar();
         }
         DrawPayoutEditor();
+        DrawEntryEditor();
     }
 
     private void DrawRetainerMarket()
@@ -500,6 +531,7 @@ public sealed class MainWindow : Window
 
     private void DrawRetainerHistory(List<LedgerEntry> sales, List<(string Character, string Retainer)> retainers)
     {
+        TextDimWrapped(L.T("entry.hint"));
         if (!BeginRetainerMarketTable("##retainer_market_history",
             ("col.item", 0), ("filter.quality", 58), ("col.qty", 44), ("retmarket.net", 92), ("retmarket.retainer", 100),
             ("retmarket.world", 96), ("col.time", 132), ("retmarket.evidence", 104))) return;
@@ -528,6 +560,7 @@ public sealed class MainWindow : Window
                 1 => "retmarket.notice", 2 => "retmarket.inferred", 3 => "retmarket.unitemized",
                 5 => "payout.manual", _ => "retmarket.legacy",
             }));
+            EntryRowContext(e);
         }
         ImGui.EndTable();
     }
@@ -551,7 +584,7 @@ public sealed class MainWindow : Window
     private void PayoutContext(LedgerEntry entry)
     {
         if (entry.Source != EntrySources.Retainer || !SpecialItems.IsRetainerLump(entry.ItemName)) return;
-        var openMenu = ImGui.IsItemHovered() && ImGui.IsMouseReleased(ImGuiMouseButton.Right);
+        var openMenu = !ImGui.GetIO().KeyShift && ImGui.IsItemHovered() && ImGui.IsMouseReleased(ImGuiMouseButton.Right);
         const string menu = "##payout_row";
         ImGui.PushID(entry.Id.ToString());
         if (openMenu) ImGui.OpenPopup(menu);
@@ -572,7 +605,7 @@ public sealed class MainWindow : Window
         }
         if (ImGui.BeginPopup(menu, ImGuiWindowFlags.NoScrollbar))
         {
-            ImGui.BeginDisabled(entry.PossibleDuplicatePayout);
+            ImGui.BeginDisabled(entry.PossibleDuplicatePayout || entry.Correction != null);
             if (ImGui.Selectable(label))
             {
                 payoutToEdit = entry;
@@ -844,6 +877,12 @@ public sealed class MainWindow : Window
         bool showValueWithDetail = false, bool rightAlign = false)
     {
         ImGui.TableNextColumn();
+        DrawTableCell(value, color, detail, showValueWithDetail, rightAlign);
+    }
+
+    private static void DrawTableCell(string value, Vector4? color = null, string? detail = null,
+        bool showValueWithDetail = false, bool rightAlign = false)
+    {
         var availableWidth = ImGui.GetContentRegionAvail().X;
         var textWidth = rightAlign ? ImGui.CalcTextSize(value).X : 0;
         if (rightAlign && textWidth < availableWidth)
@@ -1035,6 +1074,7 @@ public sealed class MainWindow : Window
             new("card.profit", Ui.Signed(sold - bought), Ui.SignColor(sold - bought)),
             new("filter.transactions", Ui.Gil(matching.Count(MatchesType)), Ui.Accent));
         var rows = matching.Where(MatchesType).ToList();
+        TextDimWrapped(L.T("entry.hint"));
 
         var sources = all.Select(e => e.Source).Distinct().OrderBy(e => L.Source(e)).ToList();
         if (salesSource is { } selectedSource && !sources.Contains(selectedSource))
@@ -1113,7 +1153,7 @@ public sealed class MainWindow : Window
             ImGui.TableSetupColumn(L.T("col.total"), ImGuiTableColumnFlags.WidthFixed, 105 * s);
             ImGui.TableSetupColumn(L.T("col.char"), ImGuiTableColumnFlags.WidthStretch, 1.6f);
             ImGui.TableSetupColumn(L.T("col.source"), ImGuiTableColumnFlags.WidthFixed, 105 * s);
-            ImGui.TableSetupColumn("##del", ImGuiTableColumnFlags.WidthFixed, 28 * s);
+            ImGui.TableSetupColumn("##actions", ImGuiTableColumnFlags.WidthFixed, 28 * s);
             FilterHeaders(9, salesSort,
                 (1, kindFilter != 0, () => FilterOptions(KindFilters(), ref kindFilter)),
                 (2, search.Length != 0, () => FilterSearch("##search", "sales.search", ref search)),
@@ -1151,12 +1191,8 @@ public sealed class MainWindow : Window
                 TableCell(Ui.Gil(e.TotalGil), e.PossibleDuplicatePayout ? Ui.Dim : amountColor, priceDetail);
                 TableCell(e.Character, Ui.Dim);
                 TableCell(L.Source(e.Source), Ui.Dim);
-                ImGui.TableNextColumn();
-                // Bei aktivem Schutz ("Verkaufsdaten nie löschen") ist das Löschen gesperrt.
-                ImGui.BeginDisabled(ledger.ProtectSales);
-                if (ImGui.SmallButton("X") && ImGui.GetIO().KeyCtrl) toDelete = e.Id;
-                ImGui.EndDisabled();
-                if (!ledger.ProtectSales && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("del.tip"));
+                if (ImGui.TableNextColumn()) EntryActions(e, ref toDelete);
+                EntryRowContext(e);
 
                 ImGui.PopID();
             }
@@ -1499,10 +1535,10 @@ public sealed class MainWindow : Window
                 L.F("exp.count", category.Count));
         }).ToArray());
         ImGui.TextWrapped(L.T("exp.hint"));
+        TextDimWrapped(L.T("entry.hint"));
         ImGui.Spacing();
 
         Guid? toDelete = null;
-        LedgerEntry? toEdit = null;
         if (ImGui.BeginTable("##gl_exp", 6, DataTableFlags, new Vector2(0, ImGui.GetContentRegionAvail().Y)))
         {
             ImGui.TableSetupColumn(L.T("col.time"), ImGuiTableColumnFlags.WidthFixed, 125 * s);
@@ -1510,7 +1546,7 @@ public sealed class MainWindow : Window
             ImGui.TableSetupColumn(L.T("col.total"), ImGuiTableColumnFlags.WidthFixed, 115 * s);
             ImGui.TableSetupColumn(L.T("col.details"), ImGuiTableColumnFlags.WidthStretch, 4f);
             ImGui.TableSetupColumn(L.T("col.char"), ImGuiTableColumnFlags.WidthStretch, 1.6f);
-            ImGui.TableSetupColumn("##del", ImGuiTableColumnFlags.WidthFixed, 28 * s);
+            ImGui.TableSetupColumn("##actions", ImGuiTableColumnFlags.WidthFixed, 28 * s);
             FilterHeaders(6, expensesSort,
                 (1, expenseType != 0, () => FilterOptions([L.T("all"), .. cards.Select(L.T)], ref expenseType)),
                 (3, expenseSearch.Length != 0, () => FilterSearch("##search", "filter.details", ref expenseSearch)));
@@ -1528,83 +1564,168 @@ public sealed class MainWindow : Window
                 ImGui.TableNextColumn();
                 ImGui.TextColored(Ui.Dim, Ui.Timestamp(e.TimeUtc));
                 ImGui.TableNextColumn();
-                var label = e.Source == EntrySources.Other
+                var label = e.Source == EntrySources.Adjustment ? L.Source(e.Source) : e.Source == EntrySources.Other
                     ? L.T(income ? "exp.otherIn" : "exp.otherOut")
                     : L.Source(e.Source == EntrySources.Teleport ? EntrySources.Teleport : EntrySources.Repair);
                 ImGui.Text(label);
                 ImGui.TableNextColumn();
                 ImGui.TextColored(income ? Ui.Good : Ui.Bad, (income ? "+" : "-") + Ui.Gil(e.TotalGil));
                 ImGui.TableNextColumn();
-                if (e.Source == EntrySources.Other)
-                {
-                    // Give blank notes a full-width hover target too. Draw the note as plain text, not an ImGui label.
-                    var position = ImGui.GetCursorScreenPos();
-                    ImGui.Selectable("##expense_details");
-                    var end = ImGui.GetItemRectMax();
-                    var drawList = ImGui.GetWindowDrawList();
-                    drawList.PushClipRect(position, end, true);
-                    drawList.AddText(position, ImGui.GetColorU32(Ui.Dim), string.IsNullOrEmpty(e.Note) ? "–" : e.Note);
-                    drawList.PopClipRect();
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip(string.IsNullOrEmpty(e.Note) ? L.T("exp.detailsHint") : $"{e.Note}\n{L.T("exp.detailsHint")}");
-                    if (ImGui.BeginPopupContextItem("##expense_details_menu"))
-                    {
-                        if (ImGui.Selectable(L.T("exp.editDetails"))) toEdit = e;
-                        ImGui.EndPopup();
-                    }
-                }
-                else
-                {
-                    ImGui.TextColored(Ui.Dim, e.Note ?? "");
-                    if (!string.IsNullOrEmpty(e.Note) && ImGui.IsItemHovered()) ImGui.SetTooltip(e.Note);
-                }
+                DrawTableCell(string.IsNullOrEmpty(e.Note) ? "–" : e.Note, Ui.Dim, e.Note, showValueWithDetail: true);
                 ImGui.TableNextColumn();
                 ImGui.TextColored(Ui.Dim, e.Character);
-                ImGui.TableNextColumn();
-                ImGui.BeginDisabled(ledger.ProtectSales);
-                if (ImGui.SmallButton("X") && ImGui.GetIO().KeyCtrl) toDelete = e.Id;
-                ImGui.EndDisabled();
-                if (!ledger.ProtectSales && ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("del.tip"));
+                if (ImGui.TableNextColumn()) EntryActions(e, ref toDelete);
+                EntryRowContext(e);
                 ImGui.PopID();
             }
             ImGui.EndTable();
         }
 
         if (toDelete != null) ledger.RemoveEntry(toDelete.Value);
-        DrawExpenseDetailsEditor(toEdit);
     }
 
-    private void DrawExpenseDetailsEditor(LedgerEntry? toEdit)
+    private void EntryActions(LedgerEntry entry, ref Guid? toDelete)
     {
-        var title = L.T("exp.editDetails") + "###expense_details_editor";
-        if (toEdit != null)
+        const string popup = "##entry_actions";
+        ImGui.PushFont(UiBuilder.IconFont);
+        var open = ImGui.SmallButton(FontAwesomeIcon.Edit.ToIconString() + "##entry_actions_button");
+        ImGui.PopFont();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L.T("table.actions"));
+        if (open) ImGui.OpenPopup(popup);
+        if (!ImGui.BeginPopup(popup)) return;
+
+        var io = ImGui.GetIO();
+        ImGui.BeginDisabled(!io.KeyShift);
+        if (ImGui.MenuItem(L.T("entry.edit"), "Shift")) entryToEdit = entry;
+        ImGui.EndDisabled();
+        ImGui.BeginDisabled(ledger.ProtectSales || !io.KeyCtrl);
+        if (ImGui.MenuItem(L.T("entry.delete"), "Ctrl")) toDelete = entry.Id;
+        ImGui.EndDisabled();
+        if (ledger.ProtectSales && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(L.T("chars.protected"));
+        ImGui.EndPopup();
+    }
+
+    private unsafe void EntryRowContext(LedgerEntry entry)
+    {
+        if (!ImGui.GetIO().KeyShift || !ImGui.IsMouseReleased(ImGuiMouseButton.Right)) return;
+        var table = ImGuiP.GetCurrentTable();
+        var clip = table.InnerClipRect;
+        var style = ImGui.GetStyle();
+        var rowBottom = Math.Max(table.RowPosY2,
+            ImGui.GetCursorScreenPos().Y - style.ItemSpacing.Y + style.CellPadding.Y);
+        var min = new Vector2(clip.Min.X, Math.Max(clip.Min.Y, table.RowPosY1));
+        var max = new Vector2(clip.Max.X, Math.Min(clip.Max.Y, rowBottom));
+        if (ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(min, max)) entryToEdit = entry;
+    }
+
+    private void DrawEntryEditor()
+    {
+        var title = L.T("entry.edit") + "###ledger_entry_editor";
+        if (entryToEdit is { } selected)
         {
-            expenseDetailsId = toEdit.Id;
-            expenseDetailsDraft = toEdit.Note ?? "";
-            expenseDetailsSaveFailed = false;
+            var characters = ledger.Characters();
+            characters.Remove(selected.Character);
+            characters.Insert(0, selected.Character);
+            entryEditor = new EntryEditor(selected) { Characters = characters };
+            entryToEdit = null;
             ImGui.OpenPopup(title);
         }
 
         if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize)) return;
-        if (ImGui.IsWindowAppearing()) ImGui.SetKeyboardFocusHere();
-        ImGui.SetNextItemWidth(420 * ImGuiHelpers.GlobalScale);
-        ImGui.InputText("##expense_details_draft", ref expenseDetailsDraft, Math.Max(4096, expenseDetailsDraft.Length + 1));
-        if (expenseDetailsSaveFailed) ImGui.TextColored(Ui.Bad, L.T("exp.detailsMissing"));
-
-        if (ImGui.Button(L.T("exp.saveDetails")) && expenseDetailsId is Guid id)
-        {
-            expenseDetailsSaveFailed = !ledger.TryEditOtherGilDetails(id, expenseDetailsDraft);
-            if (!expenseDetailsSaveFailed) ImGui.CloseCurrentPopup();
-        }
-        ImGui.SameLine();
+        if (entryEditor is { } editor) DrawEntryFields(editor);
         if (ImGui.Button(L.T("payout.cancel"))) ImGui.CloseCurrentPopup();
         ImGui.EndPopup();
+    }
+
+    private void DrawEntryFields(EntryEditor editor)
+    {
+        var expected = editor.Expected;
+        var width = 235 * ImGuiHelpers.GlobalScale;
+        var localFormat = "yyyy-MM-dd HH:mm:ss";
+        ImGui.SetNextItemWidth(width);
+        ImGui.InputText(L.T("entry.localTime") + "###edit_time", ref editor.Time, 32);
+        var time = expected.TimeUtc;
+        var validTime = editor.Time == time.ToLocalTime().ToString(localFormat, CultureInfo.InvariantCulture);
+        if (!validTime && DateTime.TryParseExact(editor.Time, localFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var local)
+            && !TimeZoneInfo.Local.IsInvalidTime(local) && !TimeZoneInfo.Local.IsAmbiguousTime(local))
+        {
+            time = local.ToUniversalTime();
+            validTime = time <= DateTime.UtcNow;
+        }
+
+        var characters = editor.Characters;
+        Combo(L.T("header.character") + "###edit_character", width, characters, ref editor.CharacterIndex);
+        var sources = new List<string> { expected.Source };
+        foreach (var source in new[] { EntrySources.Chat, EntrySources.Manual, EntrySources.Npc, EntrySources.Market,
+                     EntrySources.Retainer, EntrySources.SoldToRetainer, EntrySources.Other, EntrySources.Repair, EntrySources.Teleport })
+            if (expected.Source != source) sources.Add(source);
+        Combo(L.T("col.source") + "###edit_source", width, sources.Select(L.Source).ToArray(), ref editor.SourceIndex);
+        var sourceValue = sources[editor.SourceIndex];
+        Combo(L.T("col.type") + "###edit_kind", width, [L.T("kind.sale"), L.T("kind.purchase")], ref editor.Kind);
+        var kind = (EntryKind)editor.Kind;
+        var specialItem = sourceValue switch
+        {
+            EntrySources.Other => SpecialItems.Other,
+            EntrySources.Repair => SpecialItems.Repair,
+            EntrySources.Teleport => SpecialItems.Teleport,
+            EntrySources.Adjustment => SpecialItems.Adjustment,
+            _ => null,
+        };
+        if (specialItem == null)
+        {
+            ImGui.SetNextItemWidth(width);
+            ImGui.InputText(L.T("col.item") + "###edit_item", ref editor.Item, Math.Max(256, editor.Item.Length + 1));
+            ImGui.Checkbox("HQ###edit_hq", ref editor.Hq);
+            ImGui.SetNextItemWidth(width);
+            ImGui.InputInt(L.T("col.qty") + "###edit_quantity", ref editor.Quantity);
+        }
+
+        ImGui.SetNextItemWidth(width);
+        ImGui.InputText(L.T("col.total") + "###edit_total", ref editor.Total, 24, ImGuiInputTextFlags.CharsDecimal);
+        ImGui.SetNextItemWidth(width);
+        ImGui.InputText(L.T("col.details") + "###edit_note", ref editor.Note, Math.Max(4096, editor.Note.Length + 1));
+        var validAmount = long.TryParse(editor.Total, out var total) && (total > 0 || total == expected.TotalGil);
+        var item = specialItem == null ? editor.Item.Trim() : sourceValue == expected.Source ? expected.ItemName : specialItem;
+        var validItem = (item == expected.ItemName && sourceValue == expected.Source) || specialItem != null ||
+            (item.Length > 0 && !item.StartsWith('@'));
+        var hq = specialItem == null ? editor.Hq : sourceValue == expected.Source && expected.IsHq;
+        var quantity = specialItem == null ? editor.Quantity : sourceValue == expected.Source ? expected.Quantity : 1;
+        var valid = validTime && validAmount && validItem && quantity > 0 &&
+            (kind == EntryKind.Purchase || sourceValue is not (EntrySources.Repair or EntrySources.Teleport));
+        if (validAmount)
+        {
+            var before = expected.Kind == EntryKind.Sale ? expected.TotalGil : -(decimal)expected.TotalGil;
+            var after = kind == EntryKind.Sale ? total : -(decimal)total;
+            if (editor.Entry.PossibleDuplicatePayout) TextDimWrapped(L.F("payout.excluded", Ui.Gil(expected.TotalGil)));
+            else TextDimWrapped(L.F("entry.netChange", (after - before).ToString("+#,0;-#,0;0", L.Culture)));
+        }
+        if (!valid) TextDimWrapped(L.T("entry.invalid"));
+        if (editor.Stale) TextDimWrapped(L.T("entry.stale"));
+
+        ImGui.BeginDisabled(!valid || editor.Stale);
+        if (ImGui.Button(L.T("payout.save")) && valid)
+        {
+            var itemId = item == expected.ItemName ? expected.ItemId : specialItem == null ? Items.IdByName(item) : 0;
+            var draft = new EntryFields(time, characters[editor.CharacterIndex], kind, sourceValue, item, itemId, hq, quantity, total, editor.Note.Trim());
+            editor.Stale = !ledger.TryEditEntry(editor.Entry.Id, expected, draft);
+            if (!editor.Stale) ImGui.CloseCurrentPopup();
+        }
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (editor.Entry.Correction == null || editor.Stale) return;
+        if (ImGui.Button(L.T("entry.undo")))
+        {
+            editor.Stale = !ledger.TryEditEntry(editor.Entry.Id, expected, null);
+            if (!editor.Stale) ImGui.CloseCurrentPopup();
+        }
+        ImGui.SameLine();
     }
 
     private static int ExpenseCategory(LedgerEntry e) => e.Source switch
     {
         EntrySources.Teleport => 2,
-        EntrySources.Other => e.Kind == EntryKind.Sale ? 4 : 3,
+        EntrySources.Other or EntrySources.Adjustment => e.Kind == EntryKind.Sale ? 4 : 3,
         _ => 1,
     };
 
@@ -1695,6 +1816,7 @@ public sealed class MainWindow : Window
             ("section.detection", L.T("section.detection"), DrawDetectionSettings),
             ("section.language", L.T("section.language"), DrawLanguageSettings),
             ("section.market", L.T("settings.nav.market"), DrawMarketSettings),
+            ("section.reconcile", L.T("section.reconcile"), DrawReconcileSettings),
             ("section.tooltip", L.T("settings.nav.tooltip"), DrawTooltipSettings),
             ("section.paths", L.T("settings.nav.storage"), DrawStorageSettings),
             ("section.tracking", L.T("section.tracking"), DrawTrackingSettings),
@@ -1725,6 +1847,245 @@ public sealed class MainWindow : Window
         }
         ImGui.EndChild();
         settingsSection = nextSection;
+    }
+
+    private void DrawReconcileSettings()
+    {
+        var key = BaseKey();
+        var view = reconcileCache.Get(key, () =>
+        {
+            var from = FromUtc();
+            return new ReconcileView(from, ledger.GetReconciliation(SelectedChar(), from)
+                .OrderByDescending(row => row.Difference is long difference ? Math.Abs((decimal)difference) : (decimal?)null).ToList());
+        });
+
+        ImGui.TextUnformatted(Ranges()[rangeIdx]);
+        if (view.Rows.Count == 0)
+        {
+            TextDimWrapped(L.T("reconcile.empty"));
+            return;
+        }
+
+        var measured = view.Rows.Count(row => row.Difference.HasValue);
+        var difference = view.Rows.Sum(row => row.Difference.GetValueOrDefault());
+        var summary = measured == 0 ? L.T("reconcile.noWalletHistory")
+            : difference > 0 ? L.F("reconcile.walletAhead", Ui.Gil(difference))
+            : difference < 0 ? L.F("reconcile.ledgerAhead", Ui.Gil(-difference))
+            : view.Rows.Any(row => row.Difference is long gap && gap != 0) ? L.T("reconcile.offset")
+            : L.T("reconcile.noDifference");
+        ImGui.TextWrapped(summary);
+        if (measured > 0 && measured < view.Rows.Count)
+            TextDimWrapped(L.F("reconcile.measured", measured, view.Rows.Count));
+        if (view.Rows.Any(row => row.PartialCoverage))
+            TextDimWrapped(L.T("reconcile.partialHelp"));
+        ImGui.Spacing();
+
+        var expandedCharacter = reconcileCharacter;
+        foreach (var row in view.Rows.Where(row => row.Difference != 0 || row.Character == expandedCharacter))
+            DrawReconcileCharacter(key, view.FromUtc, row);
+
+        var matches = view.Rows.Where(row => row.Difference == 0 && row.Character != expandedCharacter).ToList();
+        if (matches.Count > 0 && ImGui.CollapsingHeader(
+                L.F(matches.Count == 1 ? "reconcile.matchOne" : "reconcile.matchMany", matches.Count) + "###reconcile_matches"))
+        {
+            foreach (var row in matches)
+                DrawReconcileCharacter(key, view.FromUtc, row);
+        }
+    }
+
+    private void DrawReconcileCharacter(string key, DateTime fromUtc, CharacterReconciliation row)
+    {
+        ImGui.PushID(row.Character);
+        ImGui.TextColored(Ui.Accent, row.Character);
+        if (row.Difference is long gap && gap != 0)
+            ImGui.TextWrapped(L.F(gap > 0 ? "reconcile.walletAhead" : "reconcile.ledgerAhead", Ui.Gil(Math.Abs(gap))));
+        else if (row.Wallet == null)
+            TextDimWrapped(L.T("reconcile.noWalletHistory"));
+        else
+            TextDimWrapped(L.T("reconcile.noDifference"));
+
+        if (row.PartialCoverage) TextDimWrapped(L.T("reconcile.partial"));
+        var expanded = reconcileCharacter == row.Character;
+        if (ImGui.SmallButton(L.T(expanded ? "reconcile.hideDetails" : "reconcile.viewDetails") + "###reconcile_details"))
+        {
+            reconcileCharacter = expanded ? null : row.Character;
+            expanded = !expanded;
+        }
+
+        if (expanded) DrawReconcileDetails(key, fromUtc, row);
+        ImGui.PopID();
+        ImGui.Spacing();
+    }
+
+    private void DrawReconcileDetails(string key, DateTime fromUtc, CharacterReconciliation row)
+    {
+        if (row.Wallet is { } wallet)
+        {
+            var opening = Ui.Timestamp(wallet.OpeningUtc);
+            if (wallet.FromDailyBaseline) opening = L.F("reconcile.dailyBaseline", opening);
+            TextDimWrapped(L.F("reconcile.opening", Ui.Gil(wallet.OpeningGil), opening));
+            TextDimWrapped(L.F("reconcile.latest", Ui.Gil(wallet.Latest.Gil), Ui.Timestamp(wallet.Latest.TimeUtc)));
+            TextDimWrapped(L.F("reconcile.walletChange", Ui.Signed(wallet.Change)));
+        }
+        TextDimWrapped(L.F("reconcile.recorded", Ui.Gil(row.Totals.Income), Ui.Gil(row.Totals.Expenses), Ui.Signed(row.Totals.Net)));
+
+        TextDimWrapped(L.T("reconcile.dailyHelp"));
+        var details = reconcileDetailsCache.Get($"{key}|{row.Character}|{fromUtc.Ticks}", () => new ReconcileDetails(
+            ledger.GetDaily(row.Character, fromUtc)
+                .Where(day => day.WalletChange.HasValue || day.Income != 0 || day.Expenses != 0).ToList(),
+            ledger.EntriesSnapshot().Where(e => e.Source == EntrySources.Adjustment && e.Character == row.Character && e.TimeUtc >= fromUtc)
+                .OrderByDescending(e => e.TimeUtc).ToList()));
+        DrawReconcileDays(details.Days);
+        DrawReconcileAdjustments(details.Adjustments);
+        DrawAdjustmentEditor(row.Character, fromUtc);
+    }
+
+    private void DrawReconcileDays(List<(DateTime Day, long Income, long Expenses, long? WalletChange)> daily)
+    {
+        if (daily.Count == 0)
+        {
+            TextDimWrapped(L.T("chart.noActivity"));
+            return;
+        }
+
+        const string popup = "###reconcile_adjustment_editor";
+        (DateTime Day, long Difference)? toAdjust = null;
+        if (!BeginReconcileDayTable(reconcileDaysSort, daily.Count)) return;
+        var days = reconcileDaysSort.Apply(daily, day => day.Day, day => day.WalletChange, day => day.Income,
+            day => day.Expenses, day => day.Income - day.Expenses, day => day.WalletChange - (day.Income - day.Expenses));
+        foreach (var day in days)
+        {
+            ImGui.TableNextRow();
+            if (ImGui.TableSetColumnIndex(0)) DrawTableCell(Ui.DateLabel(day.Day));
+            var net = day.Income - day.Expenses;
+            var difference = day.WalletChange - net;
+            if (ImGui.TableSetColumnIndex(1)) DrawTableCell(day.WalletChange is long change ? Ui.Signed(change) : "—", rightAlign: true);
+            if (ImGui.TableSetColumnIndex(2)) DrawTableCell(Ui.Gil(day.Income), rightAlign: true);
+            if (ImGui.TableSetColumnIndex(3)) DrawTableCell(Ui.Gil(day.Expenses), rightAlign: true);
+            if (ImGui.TableSetColumnIndex(4)) DrawTableCell(Ui.Signed(net), Ui.SignColor(net), rightAlign: true);
+            if (!ImGui.TableSetColumnIndex(5)) continue;
+            DrawTableCell(difference is long gap ? Ui.Signed(gap) : "—",
+                difference is null or 0 ? Ui.Dim : Ui.Gold, rightAlign: true);
+            if (difference is long nonzero && nonzero != 0)
+            {
+                ImGui.PushID(day.Day.Ticks.ToString());
+                if (ImGui.SmallButton(L.T("reconcile.addAdjustment"))) toAdjust = (day.Day, nonzero);
+                ImGui.PopID();
+            }
+        }
+        ImGui.EndTable();
+
+        if (toAdjust is { } draft)
+        {
+            adjustmentDraft = draft;
+            adjustmentAmount = Math.Abs(draft.Difference).ToString();
+            adjustmentNote = "";
+            adjustmentStale = false;
+            ImGui.OpenPopup(L.T("reconcile.addAdjustment") + popup);
+        }
+    }
+
+    private static bool BeginReconcileDayTable(ColumnSort sort, int rows)
+    {
+        string[] keys = ["reconcile.day", "card.walletChange", "card.income", "card.expenses", "card.recordedNet", "reconcile.difference"];
+        var scale = ImGuiHelpers.GlobalScale;
+        var style = ImGui.GetStyle();
+        var rowHeight = ImGui.GetTextLineHeight() + 2 * style.CellPadding.Y;
+        var height = Math.Min(rows, 5) * (rowHeight + ImGui.GetTextLineHeightWithSpacing()) + rowHeight + style.ScrollbarSize;
+        if (!ImGui.BeginTable("##reconcile_days", keys.Length, DataTableFlags | ImGuiTableFlags.ScrollX, new Vector2(0, height))) return false;
+        foreach (var key in keys)
+        {
+            var label = L.T(key);
+            var minWidth = key == "reconcile.difference" ? ImGui.CalcTextSize(L.T("reconcile.addAdjustment")).X + 12 * scale : 88 * scale;
+            var width = Math.Max(minWidth, ImGui.CalcTextSize(label).X + 24 * scale);
+            ImGui.TableSetupColumn(label, ImGuiTableColumnFlags.WidthFixed, width);
+        }
+        FilterHeaders(keys.Length, sort);
+        return true;
+    }
+
+    private void DrawAdjustmentEditor(string character, DateTime fromUtc)
+    {
+        var title = L.T("reconcile.addAdjustment") + "###reconcile_adjustment_editor";
+        if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize)) return;
+        if (adjustmentDraft is { } draft)
+        {
+            ImGui.TextUnformatted($"{character} · {Ui.DateLabel(draft.Day)}");
+            var kind = L.T(draft.Difference > 0 ? "card.income" : "card.expenses");
+            ImGui.TextUnformatted(L.F("reconcile.adjustmentPreview", kind, Ui.Signed(draft.Difference)));
+            ImGui.SetNextItemWidth(135 * ImGuiHelpers.GlobalScale);
+            ImGui.InputText(L.T("reconcile.adjustmentAmount") + "###adjustment_amount", ref adjustmentAmount, 20, ImGuiInputTextFlags.CharsDecimal);
+            ImGui.SetNextItemWidth(340 * ImGuiHelpers.GlobalScale);
+            ImGui.InputText(L.T("man.note") + "###adjustment_note", ref adjustmentNote, 512);
+            TextDimWrapped(L.T("reconcile.adjustmentHelp"));
+            if (adjustmentStale) ImGui.TextColored(Ui.Bad, L.T("reconcile.adjustmentStale"));
+            var valid = long.TryParse(adjustmentAmount, out var amount) && amount > 0;
+            ImGui.BeginDisabled(!valid || adjustmentStale);
+            if (ImGui.Button(L.T("payout.save")) && valid)
+            {
+                adjustmentStale = !ledger.TryAddReconciliationAdjustment(character, draft.Day, fromUtc, draft.Difference, amount, adjustmentNote);
+                if (!adjustmentStale) ImGui.CloseCurrentPopup();
+            }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+        }
+        if (ImGui.Button(L.T("payout.cancel"))) ImGui.CloseCurrentPopup();
+        ImGui.EndPopup();
+    }
+
+    private void DrawReconcileAdjustments(List<LedgerEntry> adjustments)
+    {
+        if (adjustments.Count == 0) return;
+        ImGui.Spacing();
+        ImGui.TextUnformatted(L.T("reconcile.adjustments"));
+        var title = L.T("reconcile.removeAdjustment") + "###reconcile_adjustment_remove";
+        TextDimWrapped(L.T("entry.hint"));
+        LedgerEntry? toRemove = null;
+        foreach (var entry in adjustments)
+        {
+            var amount = Ui.Signed(entry.Kind == EntryKind.Sale ? entry.TotalGil : -entry.TotalGil);
+            ImGui.TextUnformatted($"{Ui.DateLabel(Clock.LocalDay(entry.TimeUtc))} · {amount}");
+            EntryItemContext(entry);
+            ImGui.SameLine();
+            ImGui.PushID(entry.Id.ToString());
+            if (ImGui.SmallButton(L.T("reconcile.removeAdjustment"))) toRemove = entry;
+            ImGui.PopID();
+            if (entry.Note.Length > 0)
+            {
+                TextDimWrapped(entry.Note);
+                EntryItemContext(entry);
+            }
+        }
+        if (toRemove != null)
+        {
+            adjustmentToRemove = toRemove;
+            ImGui.OpenPopup(title);
+        }
+        if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize)) return;
+        if (adjustmentToRemove is { } selected)
+        {
+            var amount = Ui.Signed(selected.Kind == EntryKind.Sale ? selected.TotalGil : -selected.TotalGil);
+            ImGui.TextWrapped(L.F("reconcile.removeConfirm", amount, Ui.DateLabel(Clock.LocalDay(selected.TimeUtc))));
+            if (ImGui.Button(L.T("reconcile.removeAdjustment")))
+            {
+                ledger.TryRemoveReconciliationAdjustment(selected.Id);
+                adjustmentToRemove = null;
+                ImGui.CloseCurrentPopup();
+            }
+            ImGui.SameLine();
+        }
+        if (ImGui.Button(L.T("payout.cancel")))
+        {
+            adjustmentToRemove = null;
+            ImGui.CloseCurrentPopup();
+        }
+        ImGui.EndPopup();
+    }
+
+    private void EntryItemContext(LedgerEntry entry)
+    {
+        if (ImGui.GetIO().KeyShift && ImGui.IsItemHovered() && ImGui.IsMouseReleased(ImGuiMouseButton.Right))
+            entryToEdit = entry;
     }
 
     private void DrawLanguageSettings()
@@ -2078,15 +2439,18 @@ public sealed class MainWindow : Window
         if (!capture.Active)
         {
             if (ImGui.Button(L.T("retmarket.capture"))) tracker.StartPurchaseCapture(retainers: true);
+            if (ImGui.Button(L.T("tradeCapture.start"))) tracker.StartPurchaseCapture(trade: true);
         }
 
         capture = tracker.PurchaseCaptureStatus();
         ImGui.BeginDisabled(capture.Count == 0);
-        if (ImGui.Button(L.T("purchaseCapture.copy"))) ImGui.SetClipboardText(tracker.CopyPurchaseCapture());
+        if (ImGui.Button(L.T(capture.Trade ? "tradeCapture.copy" : "purchaseCapture.copy")))
+            ImGui.SetClipboardText(tracker.CopyPurchaseCapture());
         ImGui.EndDisabled();
         TextDimWrapped(L.F(capture.Active ? "purchaseCapture.active" : "purchaseCapture.count", capture.Count));
         TextDimWrapped(L.T("purchaseCapture.help"));
         TextDimWrapped(L.T("retmarket.captureHelp"));
+        TextDimWrapped(L.T("tradeCapture.help"));
         var unmatchedPurchases = ledger.UnresolvedPurchases();
         ImGui.BeginDisabled(unmatchedPurchases.Count == 0);
         if (ImGui.Button(L.T("purchaseCapture.unmatched")))

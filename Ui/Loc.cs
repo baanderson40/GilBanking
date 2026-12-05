@@ -84,6 +84,17 @@ internal static class L
         ["filter.distinctItems"] = A("Distinct items", "Verschiedene Items", "Objets distincts"),
         ["filter.quality"] = A("Quality", "Qualität", "Qualité"),
         ["filter.details"] = A("Search details", "Details suchen", "Rechercher dans les détails"),
+        ["entry.edit"] = A("Edit entry", "Eintrag bearbeiten", "Modifier l’entrée"),
+        ["entry.delete"] = A("Delete entry", "Eintrag löschen", "Supprimer l’entrée"),
+        ["entry.hint"] = A("Shift + right-click a transaction to edit it.", "Umschalt + Rechtsklick bearbeitet einen Eintrag.", "Maj + clic droit pour modifier une transaction."),
+        ["entry.localTime"] = A("Local time (YYYY-MM-DD HH:MM:SS)", "Ortszeit (JJJJ-MM-TT HH:MM:SS)", "Heure locale (AAAA-MM-JJ HH:MM:SS)"),
+        ["entry.netChange"] = A("Change to recorded net: {0} gil", "Änderung des erfassten Saldos: {0} Gil", "Variation du solde net enregistré : {0} gils"),
+        ["entry.invalid"] = A("Check the date, item, quantity, amount, and transaction type.",
+            "Prüfe Datum, Gegenstand, Menge, Betrag und Buchungsart.", "Vérifiez la date, l’objet, la quantité, le montant et le type de transaction."),
+        ["entry.stale"] = A("This entry changed or was removed. Close the editor and reopen it from the ledger.",
+            "Der Eintrag wurde geändert oder entfernt. Schließe den Editor und öffne ihn erneut über das Journal.",
+            "Cette entrée a été modifiée ou supprimée. Fermez puis rouvrez l’éditeur depuis le journal."),
+        ["entry.undo"] = A("Undo corrections", "Korrekturen rückgängig machen", "Annuler les corrections"),
         ["chart.wealth"] = A("Wealth over time (gil + retainers)", "Vermögensverlauf (Gil + Retainer)", "Évolution de la fortune (gils + servants)"),
         ["chart.notEnough"] = A(
             "Not enough data yet – the curve fills in as you play.",
@@ -117,7 +128,6 @@ internal static class L
         ["col.total"] = A("Total", "Gesamt", "Total"),
         ["col.char"] = A("Character", "Charakter", "Personnage"),
         ["col.source"] = A("Source", "Quelle", "Source"),
-        ["del.tip"] = A("Ctrl + click to delete", "Strg + Klick zum Löschen", "Ctrl + clic pour supprimer"),
 
         // ---- Items ----
         ["items.sortBy"] = A("Sort by", "Sortieren nach", "Trier par"),
@@ -234,10 +244,6 @@ internal static class L
         ["tab.expenses"] = A("Expenses & other", "Ausgaben & Sonstiges", "Dépenses & divers"),
         ["exp.otherIn"] = A("Other income", "Sonstige Einnahme", "Autre revenu"),
         ["exp.otherOut"] = A("Other expense", "Sonstige Ausgabe", "Autre dépense"),
-        ["exp.editDetails"] = A("Edit details", "Details bearbeiten", "Modifier les détails"),
-        ["exp.saveDetails"] = A("Save details", "Details speichern", "Enregistrer les détails"),
-        ["exp.detailsHint"] = A("Right-click to edit details.", "Rechtsklick zum Bearbeiten der Details.", "Clic droit pour modifier les détails."),
-        ["exp.detailsMissing"] = A("This entry is no longer available.", "Dieser Eintrag ist nicht mehr vorhanden.", "Cette entrée n’est plus disponible."),
         ["exp.cardRepair"] = A("Repairs", "Reparaturen", "Réparations"),
         ["exp.cardTeleport"] = A("Teleports", "Teleports", "Téléportations"),
         ["exp.cardOut"] = A("Other expenses", "Sonstige Ausgaben", "Autres dépenses"),
@@ -422,6 +428,72 @@ internal static class L
             "Strg + Klick. Löscht Verkäufe, Gil-Verlauf und Retainer-Daten unwiderruflich.",
             "Ctrl + clic. Supprime définitivement les ventes, l'historique des gils et les données des servants."),
         ["section.debug"] = A("Troubleshooting", "Fehlersuche", "Dépannage"),
+        ["section.reconcile"] = A("Reconcile", "Kontenabgleich", "Rapprochement"),
+        ["reconcile.walletAhead"] = A(
+            "Wallet ended up {0} gil higher than the ledger accounts for.",
+            "Der Gil-Stand liegt {0} Gil über dem Wert, den die Buchungen erklären.",
+            "Le solde du personnage dépasse de {0} gils ce que les écritures expliquent."),
+        ["reconcile.ledgerAhead"] = A(
+            "Wallet ended up {0} gil lower than the ledger accounts for.",
+            "Der Gil-Stand liegt {0} Gil unter dem Wert, den die Buchungen erklären.",
+            "Le solde du personnage est inférieur de {0} gils à ce que les écritures expliquent."),
+        ["reconcile.noDifference"] = A(
+            "No difference in the saved data.",
+            "Keine Differenz in den gespeicherten Daten.",
+            "Aucun écart dans les données enregistrées."),
+        ["reconcile.offset"] = A(
+            "The character differences cancel out in total.",
+            "Die Differenzen der einzelnen Charaktere gleichen sich insgesamt aus.",
+            "Les écarts entre les personnages se compensent au total."),
+        ["reconcile.measured"] = A(
+            "This total covers {0} of {1} characters with enough wallet history to compare.",
+            "Die Summe berücksichtigt {0} von {1} Charakteren mit ausreichendem Gil-Verlauf.",
+            "Ce total couvre {0} personnages sur {1} dont l’historique permet une comparaison."),
+        ["reconcile.empty"] = A("No character data to reconcile.", "Keine Charakterdaten zum Abgleich.", "Aucune donnée de personnage à rapprocher."),
+        ["reconcile.difference"] = A("Difference", "Differenz", "Écart"),
+        ["reconcile.partial"] = A("Incomplete wallet history", "Unvollständiger Gil-Verlauf", "Historique du solde incomplet"),
+        ["reconcile.partialHelp"] = A(
+            "Some wallet histories are incomplete. A difference can come from comparing different time spans.",
+            "Einige Gil-Verläufe sind unvollständig. Eine Differenz kann entstehen, wenn die verglichenen Zeiträume nicht übereinstimmen.",
+            "Certains historiques sont incomplets. Un écart peut venir d’une comparaison entre des périodes différentes."),
+        ["reconcile.matchOne"] = A("{0} character shows no difference", "{0} Charakter ohne Differenz", "{0} personnage sans écart"),
+        ["reconcile.matchMany"] = A("{0} characters show no difference", "{0} Charaktere ohne Differenz", "{0} personnages sans écart"),
+        ["reconcile.viewDetails"] = A("View details", "Details anzeigen", "Voir les détails"),
+        ["reconcile.hideDetails"] = A("Hide details", "Details ausblenden", "Masquer les détails"),
+        ["reconcile.dailyBaseline"] = A("saved start-of-day balance, {0}", "gespeicherter Tagesanfangswert, {0}", "solde enregistré en début de journée, {0}"),
+        ["reconcile.opening"] = A("Opening wallet: {0} gil ({1})", "Anfangsbestand: {0} Gil ({1})", "Solde de départ : {0} gils ({1})"),
+        ["reconcile.latest"] = A("Latest wallet: {0} gil ({1})", "Letzter Gil-Stand: {0} Gil ({1})", "Dernier solde : {0} gils ({1})"),
+        ["reconcile.walletChange"] = A("Wallet change: {0} gil", "Änderung des Gil-Stands: {0} Gil", "Variation du solde : {0} gils"),
+        ["reconcile.recorded"] = A(
+            "Recorded income: {0} gil · Expenses: {1} gil · Net: {2} gil",
+            "Erfasste Einnahmen: {0} Gil · Ausgaben: {1} Gil · Saldo: {2} Gil",
+            "Revenus enregistrés : {0} gils · Dépenses : {1} gils · Solde net : {2} gils"),
+        ["reconcile.noWalletHistory"] = A(
+            "There aren’t enough wallet observations to measure a change.",
+            "Es gibt zu wenige gespeicherte Gil-Stände, um die Änderung zu ermitteln.",
+            "Les relevés de solde sont insuffisants pour mesurer une variation."),
+        ["reconcile.dailyHelp"] = A(
+            "Wallet changes are shown on the day they were observed. A dash means no measurable wallet change for that day.",
+            "Änderungen des Gil-Stands erscheinen am Tag ihrer Erfassung. Ein Strich bedeutet, dass an diesem Tag keine Änderung messbar war.",
+            "Les variations du solde sont affichées à la date du relevé. Un tiret indique qu’aucune variation n’a pu être mesurée ce jour-là."),
+        ["reconcile.day"] = A("Day", "Tag", "Jour"),
+        ["src.Adjustment"] = A("Manual adjustment", "Manueller Ausgleich", "Ajustement manuel"),
+        ["reconcile.addAdjustment"] = A("Add adjustment", "Ausgleich hinzufügen", "Ajouter un ajustement"),
+        ["reconcile.adjustments"] = A("Manual adjustments", "Manuelle Ausgleiche", "Ajustements manuels"),
+        ["reconcile.adjustmentAmount"] = A("Amount (gil)", "Betrag (Gil)", "Montant (gils)"),
+        ["reconcile.adjustmentPreview"] = A("{0} adjustment · Current difference: {1} gil",
+            "Ausgleich ({0}) · Aktuelle Differenz: {1} Gil", "Ajustement ({0}) · Écart actuel : {1} gils"),
+        ["reconcile.adjustmentHelp"] = A(
+            "This changes the recorded net for that day. It does not change your wallet. Add a note if you know what happened.",
+            "Dies ändert den erfassten Saldo für diesen Tag. Dein Gil-Stand bleibt unverändert. Du kannst den Grund als Notiz eintragen.",
+            "Le solde net enregistré de ce jour sera ajusté. Votre solde réel ne changera pas. Ajoutez une note si vous connaissez la raison."),
+        ["reconcile.adjustmentStale"] = A(
+            "The difference changed. Close this dialog and check the updated day before adding an adjustment.",
+            "Die Differenz hat sich geändert. Schließe dieses Fenster und prüfe den aktualisierten Tag.",
+            "L’écart a changé. Fermez cette fenêtre et vérifiez les valeurs du jour avant d’ajouter un ajustement."),
+        ["reconcile.removeAdjustment"] = A("Remove adjustment", "Ausgleich entfernen", "Supprimer l’ajustement"),
+        ["reconcile.removeConfirm"] = A("Remove the {0} gil adjustment for {1}?",
+            "Den Ausgleich über {0} Gil für {1} entfernen ?", "Supprimer l’ajustement de {0} gils du {1} ?"),
         ["purchaseCapture.start"] = A("Capture purchase logs", "Kaufprotokoll starten", "Capturer les journaux d'achat"),
         ["purchaseCapture.stop"] = A("Stop capture", "Aufzeichnung beenden", "Arrêter la capture"),
         ["purchaseCapture.copy"] = A("Copy capture", "Aufzeichnung kopieren", "Copier la capture"),
@@ -432,6 +504,14 @@ internal static class L
             "Capture lasts up to 90 seconds or 160 events. Make an NPC or market board purchase, then copy the game log IDs, parameters, and gil changes.",
             "Die Aufzeichnung endet nach 90 Sekunden oder 160 Ereignissen. Kaufe beim NPC oder am Marktbrett und kopiere dann die Protokoll-IDs, Parameter und Gil-Änderungen.",
             "La capture dure jusqu'à 90 secondes ou 160 événements. Achetez chez un PNJ ou à l'hôtel des ventes, puis copiez les identifiants de journal, les paramètres et les variations de gils."),
+        ["tradeCapture.start"] = A("Start trade capture", "Handelsaufzeichnung starten", "Démarrer la capture d’échange"),
+        ["trade.received"] = A("Received {0} gil from {1}", "{0} Gil von {1} erhalten", "{0} gils reçus de {1}"),
+        ["trade.sent"] = A("Traded {0} gil to {1}", "{0} Gil an {1} übergeben", "{0} gils remis à {1}"),
+        ["tradeCapture.copy"] = A("Copy trade capture", "Handelsaufzeichnung kopieren", "Copier la capture d’échange"),
+        ["tradeCapture.help"] = A(
+            "Start trade capture, complete one gil trade, then copy the capture. It includes game log IDs and parameters, any players named by the log, the trade partner when available, and signed wallet changes.",
+            "Starte die Handelsaufzeichnung, schließe einen Handel mit Gil ab und kopiere die Aufzeichnung. Sie enthält Protokoll-IDs und Parameter, im Protokoll genannte Spieler, den Handelspartner (falls verfügbar) und Gil-Änderungen mit Vorzeichen.",
+            "Démarrez la capture, effectuez un échange de gils, puis copiez la capture. Elle contient les identifiants et paramètres du journal, les joueurs cités, le partenaire si disponible et les variations signées du solde."),
         ["chk.debug"] = A("Log system messages containing \"gil\"", "Systemnachrichten mit \"Gil\" mitschreiben", "Enregistrer les messages système contenant « gil »"),
         ["debug.help"] = A(
             "If sales aren't detected: enable this, wait for a sale and check the exact message text. Then enter the matching words above.",
@@ -642,6 +722,7 @@ internal static class L
         : name == SpecialItems.Repair ? T("src.Repair")
         : name == SpecialItems.Teleport ? T("src.Teleport")
         : name == SpecialItems.Other ? T("src.Other")
+        : name == SpecialItems.Adjustment ? T("src.Adjustment")
         : name == SpecialItems.MarketPurchaseBatch ? T("name.marketPurchaseBatch")
         : SpecialItems.IsRetainerLump(name) ? $"{T("name.retainer")}: {SpecialItems.RetainerNameOf(name)} ({T("name.unresolved")})"
         : name;

@@ -28,12 +28,12 @@ internal static class Ui
 
     public static string Signed(long v) => (v > 0 ? "+" : "") + Gil(v);
 
-    private const string DatePattern = "MM'/'dd'/'yy";
+    public static string DateLabel(DateTime localDay) => localDay.ToString("MM'/'dd'/'yy", CultureInfo.InvariantCulture);
 
     public static string Timestamp(DateTime utc)
     {
         var local = utc.ToLocalTime();
-        return $"{local.ToString(DatePattern, CultureInfo.InvariantCulture)} {local.ToString("t", L.Culture)}";
+        return $"{DateLabel(local)} {local.ToString("t", L.Culture)}";
     }
 
     public static Vector4 SignColor(long v) => v > 0 ? Good : v < 0 ? Bad : Dim;
@@ -257,7 +257,7 @@ internal static class Ui
             DrawBar(x - barW / 2, net, net < 0 ? Bad : Good, hovered == i);
             if (i % labelInterval == 0)
             {
-                var label = day.Day.ToString(DatePattern, CultureInfo.InvariantCulture);
+                var label = DateLabel(day.Day);
                 dl.AddText(new Vector2(x - ImGui.CalcTextSize(label).X / 2, plot1.Y + 6 * s), U(Dim), label);
             }
         }
@@ -281,7 +281,7 @@ internal static class Ui
         {
             var d = days[hovered];
             ImGui.SetTooltip(L.F("bar.tip",
-                $"{d.Day.ToString("dddd", L.Culture)}, {d.Day.ToString(DatePattern, CultureInfo.InvariantCulture)}",
+                $"{d.Day.ToString("dddd", L.Culture)}, {DateLabel(d.Day)}",
                 Gil(d.Income), Gil(d.Expenses), Signed(d.Income - d.Expenses),
                 d.WalletChange is long change ? Signed(change) : L.T("chart.noWallet")));
         }

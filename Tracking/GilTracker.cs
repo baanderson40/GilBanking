@@ -8,6 +8,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.UI.Arrays;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using Lumina.Excel.Sheets;
 
@@ -55,6 +56,7 @@ public sealed unsafe class GilTracker : IDisposable
     // Sonstige Gil-Änderungen warten kurz, ob eine Retainer-Bewegung dazu passt (Ein-/Auszahlung).
     private readonly List<(long Delta, DateTime At, string Note, string Key)> pendingOther = new();
     private readonly List<(string Character, long Signed, DateTime At)> retainerMoves = new();
+    private readonly TradeGilEvidence tradeGil = new();
 
     private readonly IFramework framework;
     private readonly IChatGui chat;
@@ -89,6 +91,11 @@ public sealed unsafe class GilTracker : IDisposable
     private readonly List<string> purchaseCapture = new();
     private DateTime purchaseCaptureUntil;
     private bool captureRetainers;
+    private bool captureTrade;
+    private static readonly TimeSpan TradeCaptureTail = TimeSpan.FromSeconds(5);
+    private DateTime tradeLastOpen;
+    private string? tradePartner;
+    private bool tradeWasOpen;
     private (string Character, DateTime Until, bool Loading)? pendingTeleport;
     private (LedgerEntry Entry, DateTime Until, bool Loading)? pendingTeleportExpense;
     private bool teleportCastCharged;
@@ -123,17 +130,21 @@ public sealed unsafe class GilTracker : IDisposable
     /// <summary>Letzte erkannte Gil-Änderungen mit offenen Fenstern (für die Fehlersuche).</summary>
     public List<string> RecentGilChanges() => recentGil.ToList();
 
-    public (bool Active, int Count) PurchaseCaptureStatus()
+    public (bool Active, int Count, bool Trade) PurchaseCaptureStatus()
     {
-        lock (purchaseCaptureLock) return (IsPurchaseCaptureActive(DateTime.UtcNow), purchaseCapture.Count);
+        lock (purchaseCaptureLock) return (IsPurchaseCaptureActive(DateTime.UtcNow), purchaseCapture.Count, captureTrade);
     }
 
-    public void StartPurchaseCapture(bool retainers = false)
+    public void StartPurchaseCapture(bool retainers = false, bool trade = false)
     {
         lock (purchaseCaptureLock)
         {
             purchaseCapture.Clear();
             captureRetainers = retainers;
+            captureTrade = trade;
+            tradeLastOpen = default;
+            tradePartner = null;
+            tradeWasOpen = false;
             purchaseCaptureUntil = DateTime.UtcNow.AddSeconds(90);
         }
     }
@@ -146,7 +157,8 @@ public sealed unsafe class GilTracker : IDisposable
     public string CopyPurchaseCapture()
     {
         lock (purchaseCaptureLock)
-            return $"GilBanking {(captureRetainers ? "retainer" : "purchase")} capture (UTC)\n" + string.Join("\n", purchaseCapture);
+            return $"GilBanking {(captureTrade ? "trade" : captureRetainers ? "retainer" : "purchase")} capture (UTC)\n" +
+                string.Join("\n", purchaseCapture);
     }
 
     internal void CaptureRetainer(string line)
@@ -167,6 +179,20 @@ public sealed unsafe class GilTracker : IDisposable
     private void ObserveTransactionLog(ILogMessage message)
     {
         var id = message.LogMessageId;
+        if (id is 32 or 33 or 34 or 38 or 10921 or 10923)
+        {
+            try
+            {
+                ObserveTradeLog(message);
+            }
+            catch (Exception ex)
+            {
+                tradeGil.Reset();
+                Plugin.Log.Error(ex, "Failed to read trade log evidence.");
+            }
+            return;
+        }
+
         if (id == 736)
         {
             var order = ItemOrderModule.Instance();
@@ -240,12 +266,64 @@ public sealed unsafe class GilTracker : IDisposable
         }
     }
 
+    private void ObserveTradeLog(ILogMessage message)
+    {
+        if (!config.TrackOtherGil)
+        {
+            tradeGil.Reset();
+            return;
+        }
+
+        var id = message.LogMessageId;
+        if (id is 32 or 34)
+        {
+            tradeGil.Reset();
+            return;
+        }
+
+        var character = CurrentKey();
+        if (character == null) return;
+        var now = DateTime.UtcNow;
+        if (id == 33)
+        {
+            tradeGil.Reset();
+            if (message.TargetEntity is not { IsPlayer: true } target) return;
+
+            var partner = target.Name.ExtractText();
+            var visible = IsAddonVisible("Trade");
+            if (!visible && !condition[ConditionFlag.TradeOpen]) return;
+            var observedPartner = ReadTradePartner(visible);
+            if (!string.IsNullOrWhiteSpace(partner) && string.Equals(partner, observedPartner, StringComparison.OrdinalIgnoreCase))
+                tradeGil.ObservePartner(character, partner, now);
+        }
+        else if (id == 38)
+        {
+            tradeGil.Complete(character, now);
+        }
+        else if (message.TryGetIntParameter(0, out var amount) && amount > 0)
+        {
+            // The trade logs report unsigned amounts; 10921 is outgoing and 10923 is incoming.
+            tradeGil.ObserveGil(character, id == 10923 ? amount : -amount, now);
+        }
+    }
+
     private void CapturePurchaseLog(ILogMessage message)
     {
         var now = DateTime.UtcNow;
         lock (purchaseCaptureLock)
         {
             if (!IsPurchaseCaptureActive(now)) return;
+
+            if (captureTrade)
+            {
+                if (!ObserveTradeCapture(now)) return;
+                var tradeLine = new StringBuilder($"{now:HH:mm:ss.fff} LOG id={message.LogMessageId} tradePartner={JsonSerializer.Serialize(tradePartner)}");
+                AppendTradeLogEntity(tradeLine, "source", message.SourceEntity);
+                AppendTradeLogEntity(tradeLine, "target", message.TargetEntity);
+                AppendLogParameters(tradeLine, message);
+                if (IsPurchaseCaptureActive(now)) purchaseCapture.Add(tradeLine.ToString());
+                return;
+            }
 
             var selectedRetainer = HasSelectedRetainer();
             var windows = (captureRetainers ? RetainerCaptureAddons : PurchaseAddons).Where(IsAddonVisible).ToArray();
@@ -258,19 +336,69 @@ public sealed unsafe class GilTracker : IDisposable
             var line = new StringBuilder($"{now:HH:mm:ss.fff} LOG id={message.LogMessageId} windows=[{string.Join(", ", windows)}]");
             if (captureRetainers || message.LogMessageId == 1688)
                 line.Append($" retainerSelected={selectedRetainer}");
-            for (var i = 0; i < message.ParameterCount; i++)
-            {
-                line.Append($" p{i}=");
-                if (message.TryGetIntParameter(i, out var number))
-                    line.Append(number);
-                else if (message.TryGetStringParameter(i, out var text))
-                    line.Append(JsonSerializer.Serialize(text.ExtractText()))
-                        .Append(" hex=").Append(Convert.ToHexString(text.Data.Span));
-                else
-                    line.Append("<unsupported>");
-            }
+            AppendLogParameters(line, message);
             purchaseCapture.Add(line.ToString());
         }
+    }
+
+    private static void AppendLogParameters(StringBuilder line, ILogMessage message)
+    {
+        for (var i = 0; i < message.ParameterCount; i++)
+        {
+            line.Append($" p{i}=");
+            if (message.TryGetIntParameter(i, out var number))
+                line.Append(number);
+            else if (message.TryGetStringParameter(i, out var text))
+                line.Append(JsonSerializer.Serialize(text.ExtractText()))
+                    .Append(" hex=").Append(Convert.ToHexString(text.Data.Span));
+            else
+                line.Append("<unsupported>");
+        }
+    }
+
+    private static void AppendTradeLogEntity(StringBuilder line, string role, ILogMessageEntity? entity)
+    {
+        if (entity is not { IsPlayer: true }) return;
+        line.Append($" {role}Player=").Append(JsonSerializer.Serialize(entity.Name.ExtractText()))
+            .Append($" {role}WorldId={entity.HomeWorldId}");
+    }
+
+    // Called under purchaseCaptureLock, only while the trade capture is active.
+    private bool ObserveTradeCapture(DateTime now)
+    {
+        var visible = IsAddonVisible("Trade");
+        var open = visible || condition[ConditionFlag.TradeOpen];
+        if (open)
+        {
+            if (!tradeWasOpen) tradePartner = null;
+            tradeLastOpen = now;
+            var partner = ReadTradePartner(visible);
+            if (!tradeWasOpen || (partner != null && partner != tradePartner))
+            {
+                tradePartner = partner;
+                purchaseCapture.Add($"{now:HH:mm:ss.fff} TRADE context partner={JsonSerializer.Serialize(tradePartner)}");
+            }
+        }
+        else if (tradeWasOpen)
+        {
+            tradeLastOpen = now;
+            purchaseCapture.Add($"{now:HH:mm:ss.fff} TRADE closed partner={JsonSerializer.Serialize(tradePartner)}");
+        }
+        tradeWasOpen = open;
+        return open || now - tradeLastOpen <= TradeCaptureTail;
+    }
+
+    private string? ReadTradePartner(bool visible)
+    {
+        var inventory = InventoryManager.Instance();
+        if (inventory != null && inventory->TradePartnerEntityId != 0 &&
+            objectTable.SearchByEntityId(inventory->TradePartnerEntityId) is IPlayerCharacter player)
+            return player.Name.TextValue;
+
+        var trade = visible ? TradeStringArray.Instance() : null;
+        if (trade == null) return null;
+        var name = trade->TradePartnerName.ToString();
+        return string.IsNullOrWhiteSpace(name) ? null : name;
     }
 
     private static bool HasSelectedRetainer()
@@ -368,6 +496,11 @@ public sealed unsafe class GilTracker : IDisposable
     {
         if (now < nextFast) return;
         nextFast = now.AddMilliseconds(250);
+
+        lock (purchaseCaptureLock)
+        {
+            if (captureTrade && IsPurchaseCaptureActive(now)) ObserveTradeCapture(now);
+        }
 
         var player = objectTable.LocalPlayer;
         var loading = condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51];
@@ -498,11 +631,19 @@ public sealed unsafe class GilTracker : IDisposable
         {
             if (IsPurchaseCaptureActive(now))
             {
-                var windows = captureRetainers
-                    ? RetainerCaptureAddons.Where(IsAddonVisible)
-                    : shown.Intersect(PurchaseAddons);
-                var retainerContext = captureRetainers ? $" retainerSelected={HasSelectedRetainer()}" : "";
-                purchaseCapture.Add($"{now:HH:mm:ss.fff} WALLET delta={delta:+0;-0;0} windows=[{string.Join(", ", windows)}] hoveredItem={hovered}{retainerContext}");
+                if (captureTrade)
+                {
+                    if (ObserveTradeCapture(now) && IsPurchaseCaptureActive(now))
+                        purchaseCapture.Add($"{now:HH:mm:ss.fff} WALLET delta={delta:+0;-0;0} tradePartner={JsonSerializer.Serialize(tradePartner)}");
+                }
+                else
+                {
+                    var windows = captureRetainers
+                        ? RetainerCaptureAddons.Where(IsAddonVisible)
+                        : shown.Intersect(PurchaseAddons);
+                    var retainerContext = captureRetainers ? $" retainerSelected={HasSelectedRetainer()}" : "";
+                    purchaseCapture.Add($"{now:HH:mm:ss.fff} WALLET delta={delta:+0;-0;0} windows=[{string.Join(", ", windows)}] hoveredItem={hovered}{retainerContext}");
+                }
             }
         }
         recentGil.Insert(0, $"{(delta > 0 ? "+" : "")}{delta:N0} | {(shown.Count > 0 ? string.Join(", ", shown) : "-")} | item {hovered}");
@@ -654,7 +795,9 @@ public sealed unsafe class GilTracker : IDisposable
                 TotalGil = Math.Abs(p.Delta),
                 Character = p.Key,
                 Source = EntrySources.Other,
-                Note = NoteFor(p),
+                Note = tradeGil.TryMatch(p.Key, p.Delta, p.At, now) is { } partner
+                    ? L.F(p.Delta > 0 ? "trade.received" : "trade.sent", Ui.Gil(Math.Abs(p.Delta)), partner)
+                    : NoteFor(p),
             });
         }
         directSaleCredits.RemoveAll(c => (now - c.At).TotalSeconds > 6);

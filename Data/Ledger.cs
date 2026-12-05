@@ -165,7 +165,7 @@ public sealed class Ledger
     /// <summary>Kopie aller Einträge für Auswertungen im UI (die Liste selbst wird nicht geteilt).</summary>
     public List<LedgerEntry> EntriesSnapshot()
     {
-        lock (sync) return new List<LedgerEntry>(Data.Entries);
+        lock (sync) return EffectiveEntries().ToList();
     }
 
     /// <summary>Zuletzt gespeicherte Retainer-Gil eines Charakters (Kopie), oder null.</summary>
@@ -786,8 +786,7 @@ public sealed class Ledger
             });
         }
 
-        ReplaceEntries(payouts.Concat(consumed), itemized);
-        return RetainerPayoutStatus.Unknown;
+        return ReplaceEntries(payouts.Concat(consumed), itemized) ? RetainerPayoutStatus.Unknown : RetainerPayoutStatus.Ambiguous;
     }
 
     internal bool TryItemizePayout(Guid id, IReadOnlyList<PayoutItem> items)
@@ -972,7 +971,7 @@ public sealed class Ledger
         if (ProtectSales) return false;
         lock (sync)
         {
-            Data.Entries.RemoveAll(e => e.Character == character);
+            Data.Entries.RemoveAll(e => (e.Correction?.Character ?? e.Character) == character);
             Data.UnresolvedPurchaseEvidence.RemoveAll(e => e.Character == character);
             Data.Snapshots.Remove(character);
             Data.Retainers.Remove(character);
@@ -992,24 +991,49 @@ public sealed class Ledger
     public int CountRetainerLumps(string? character)
     {
         lock (sync)
-            return Data.Entries.Count(e => e.Source == EntrySources.Retainer && SpecialItems.IsRetainerLump(e.ItemName)
+            return EffectiveEntries().Count(e => e.Source == EntrySources.Retainer && SpecialItems.IsRetainerLump(e.ItemName)
                                            && (character == null || e.Character == character));
     }
 
-    internal bool TryEditOtherGilDetails(Guid id, string note)
+    internal bool TryEditEntry(Guid id, EntryFields expected, EntryFields? edited)
     {
         lock (sync)
         {
-            var index = Data.Entries.FindIndex(e => e.Id == id && e.Source == EntrySources.Other);
+            var index = Data.Entries.FindIndex(e => e.Id == id);
             if (index < 0) return false;
             var entry = Data.Entries[index];
-            var trimmed = note.Trim();
-            if (entry.Note == trimmed) return true;
-            Data.Entries[index] = entry.WithNote(trimmed);
+            if (EntryFields.From(entry.Effective()) != expected) return false;
+
+            EntryCorrection? correction = null;
+            if (edited != null)
+            {
+                if ((edited.TimeUtc != expected.TimeUtc && (edited.TimeUtc.Kind != DateTimeKind.Utc || edited.TimeUtc > DateTime.UtcNow)) ||
+                    string.IsNullOrWhiteSpace(edited.Character) || string.IsNullOrWhiteSpace(edited.Source) ||
+                    !Enum.IsDefined(edited.Kind) || edited.Quantity <= 0 ||
+                    (edited.TotalGil <= 0 && edited.TotalGil != expected.TotalGil)) return false;
+
+                var original = EntryFields.From(entry);
+                if (edited != original)
+                    correction = new EntryCorrection(
+                        edited.TimeUtc == original.TimeUtc ? null : edited.TimeUtc,
+                        edited.Character == original.Character ? null : edited.Character,
+                        edited.Kind == original.Kind ? null : edited.Kind,
+                        edited.Source == original.Source ? null : edited.Source,
+                        edited.ItemName == original.ItemName ? null : edited.ItemName,
+                        edited.ItemId == original.ItemId && edited.ItemName == original.ItemName ? null : edited.ItemId,
+                        edited.IsHq == original.IsHq ? null : edited.IsHq,
+                        edited.Quantity == original.Quantity ? null : edited.Quantity,
+                        edited.TotalGil == original.TotalGil ? null : edited.TotalGil,
+                        edited.Note == original.Note ? null : edited.Note);
+            }
+            if (correction == entry.Correction) return true;
+            Data.Entries[index] = entry.WithCorrection(correction);
             MarkDirty();
             return true;
         }
     }
+
+    private IEnumerable<LedgerEntry> EffectiveEntries() => Data.Entries.Select(e => e.Effective());
 
     internal void KeepUnresolvedPurchases(IEnumerable<LedgerEntry> evidence)
     {
@@ -1039,11 +1063,24 @@ public sealed class Ledger
         {
             var ids = new HashSet<Guid>(remove.Select(e => e.Id));
             if (ids.Count == 0) return false;
-            var present = Data.Entries.Count(e => ids.Contains(e.Id));
-            if (present != ids.Count) return false;
+            var existing = Data.Entries.Where(e => ids.Contains(e.Id)).ToList();
+            if (existing.Count != ids.Count) return false;
+            var replacements = add.ToList();
+            var corrected = existing.Where(e => e.Correction != null).ToList();
+            if (corrected.Count > 0)
+            {
+                if (existing.Count == 1 && replacements.Count == 1)
+                {
+                    replacements[0] = replacements[0].WithCorrection(corrected[0].Correction);
+                    replacements[0].Id = corrected[0].Id;
+                }
+                else
+                    // A correction to one transaction cannot be assigned to a split or combined payout.
+                    return false;
+            }
 
             Data.Entries.RemoveAll(e => ids.Contains(e.Id));
-            Data.Entries.AddRange(add);
+            Data.Entries.AddRange(replacements);
             MarkDirty();
             return true;
         }
@@ -1053,7 +1090,7 @@ public sealed class Ledger
     {
         lock (sync)
         {
-            return Data.Entries.Select(e => e.Character)
+            return EffectiveEntries().Select(e => e.Character)
                        .Concat(Data.Snapshots.Keys)
                        .Concat(Data.Retainers.Keys)
                        .Concat(Data.RetainerMarkets.Values.Select(r => r.Character))
@@ -1075,14 +1112,14 @@ public sealed class Ledger
         {
             long income = 0, expenses = 0, sales = 0;
             int incomeCount = 0, expenseCount = 0, saleCount = 0;
-            foreach (var e in Data.Entries)
+            foreach (var e in EffectiveEntries())
             {
                 if (!CountsInOverview(e, ch, fromUtc)) continue;
                 if (e.Kind == EntryKind.Sale)
                 {
                     income += e.TotalGil;
                     incomeCount++;
-                    if (e.Source != EntrySources.Other)
+                    if (e.Source is not (EntrySources.Other or EntrySources.Adjustment))
                     {
                         sales += e.TotalGil;
                         saleCount++;
@@ -1104,7 +1141,7 @@ public sealed class Ledger
         {
             var today = Clock.LocalDay(DateTime.UtcNow);
             var first = fromUtc == DateTime.MinValue
-                ? Data.Entries.Where(e => CountsInOverview(e, ch, fromUtc))
+                ? EffectiveEntries().Where(e => CountsInOverview(e, ch, fromUtc))
                     .Select(e => Clock.LocalDay(e.TimeUtc))
                     .Concat(Data.Snapshots.Where(kv => Match(ch, kv.Key) && kv.Value.Count > 0)
                         .Select(kv => Clock.LocalDay(kv.Value[0].TimeUtc)))
@@ -1115,7 +1152,7 @@ public sealed class Ledger
             var expenses = new long[days];
 
             // Ein Durchlauf über alle Einträge statt einem pro Tag.
-            foreach (var e in Data.Entries)
+            foreach (var e in EffectiveEntries())
             {
                 if (!CountsInOverview(e, ch, fromUtc)) continue;
                 var idx = (int)(Clock.LocalDay(e.TimeUtc) - today).TotalDays + days - 1;
@@ -1143,7 +1180,7 @@ public sealed class Ledger
                         if (i == snapshots.Count - 1)
                             wallet[index] = (wallet[index] ?? 0) + snapshot.Gil - session!.StartGil;
                     }
-                    else if (i > 0)
+                    else if (i > 0 && snapshot.TimeUtc > fromUtc)
                     {
                         wallet[index] = (wallet[index] ?? 0) + snapshot.Gil - snapshots[i - 1].Gil;
                     }
@@ -1162,7 +1199,7 @@ public sealed class Ledger
         lock (sync)
         {
             var map = new Dictionary<string, ItemStat>();
-            foreach (var e in Data.Entries.OrderBy(e => e.TimeUtc))
+            foreach (var e in EffectiveEntries().OrderBy(e => e.TimeUtc))
             {
                 if (e.TimeUtc < fromUtc || !Match(ch, e.Character)) continue;
                 if (highQuality.HasValue && (e.IsHq != highQuality.Value || (e.ItemId == 0 && !e.IsHq))) continue;
@@ -1233,25 +1270,83 @@ public sealed class Ledger
     {
         lock (sync)
         {
-            var today = fromUtc == Clock.TodayStartUtc ? Clock.TodayKey : null;
             long? change = null;
             foreach (var (key, snapshots) in Data.Snapshots)
             {
-                if (!Match(character, key) || snapshots.Count == 0) continue;
-
-                var latest = snapshots[^1];
-                if (today != null && Data.Sessions.TryGetValue(key, out var session) && session.Day == today)
-                {
-                    change = (change ?? 0) + latest.Gil - session.StartGil;
-                    continue;
-                }
-
-                // If history begins within the range, measure only from the first known balance.
-                var baseline = snapshots.FindLast(s => s.TimeUtc <= fromUtc) ?? snapshots[0];
-                if (snapshots.Count > 1)
-                    change = (change ?? 0) + latest.Gil - baseline.Gil;
+                if (Match(character, key) && GetWalletObservation(key, snapshots, fromUtc) is { } wallet)
+                    change = (change ?? 0) + wallet.Change;
             }
             return change;
+        }
+    }
+
+    private WalletObservation? GetWalletObservation(string character, List<GilSnapshot> snapshots, DateTime fromUtc)
+    {
+        if (snapshots.Count == 0) return null;
+
+        var latest = snapshots[^1];
+        if (fromUtc == Clock.TodayStartUtc && Data.Sessions.TryGetValue(character, out var session) && session.Day == Clock.TodayKey)
+            return new WalletObservation(session.StartGil, fromUtc, latest, FromDailyBaseline: true);
+
+        if (snapshots.Count < 2) return null;
+
+        // If history begins within the range, measure only from the first known balance.
+        var opening = snapshots.FindLast(s => s.TimeUtc <= fromUtc) ?? snapshots[0];
+        return new WalletObservation(opening.Gil, opening.TimeUtc, latest, FromDailyBaseline: false);
+    }
+
+    internal List<CharacterReconciliation> GetReconciliation(string? character, DateTime fromUtc)
+    {
+        lock (sync)
+        {
+            var rows = new List<CharacterReconciliation>();
+            foreach (var key in Characters().Where(key => Match(character, key)))
+            {
+                var wallet = Data.Snapshots.TryGetValue(key, out var snapshots)
+                    ? GetWalletObservation(key, snapshots, fromUtc)
+                    : null;
+                var partialCoverage = wallet != null && (fromUtc != DateTime.MinValue
+                    ? wallet.OpeningUtc > fromUtc || wallet.Latest.TimeUtc < fromUtc
+                    : EffectiveEntries().Any(e => CountsInOverview(e, key, fromUtc) && e.TimeUtc < wallet.OpeningUtc));
+                rows.Add(new CharacterReconciliation(key, GetTotals(key, fromUtc), wallet, partialCoverage));
+            }
+            return rows;
+        }
+    }
+
+    internal bool TryAddReconciliationAdjustment(string character, DateTime day, DateTime fromUtc,
+        long expectedDifference, long amount, string note)
+    {
+        if (amount <= 0 || expectedDifference == 0) return false;
+        lock (sync)
+        {
+            if (!Data.Snapshots.TryGetValue(character, out var snapshots)) return false;
+            var observation = snapshots.FindLast(s => s.TimeUtc >= fromUtc && Clock.LocalDay(s.TimeUtc) == day);
+            var activity = GetDaily(character, fromUtc).Find(d => d.Day == day);
+            if (observation == null || activity.WalletChange - (activity.Income - activity.Expenses) != expectedDifference)
+                return false;
+
+            AddEntry(new LedgerEntry
+            {
+                Character = character,
+                TimeUtc = observation.TimeUtc,
+                Kind = expectedDifference > 0 ? EntryKind.Sale : EntryKind.Purchase,
+                TotalGil = amount,
+                Source = EntrySources.Adjustment,
+                ItemName = SpecialItems.Adjustment,
+                Note = note.Trim(),
+            });
+            return true;
+        }
+    }
+
+    internal bool TryRemoveReconciliationAdjustment(Guid id)
+    {
+        lock (sync)
+        {
+            if (Data.Entries.RemoveAll(e => e.Id == id && e.Source == EntrySources.Adjustment) == 0) return false;
+            MarkDirty();
+            return true;
         }
     }
 
@@ -1262,10 +1357,10 @@ public sealed class Ledger
         {
             long rep = 0, teleport = 0, oo = 0, oi = 0;
             int rc = 0, teleportCount = 0, ooc = 0, oic = 0;
-            foreach (var e in Data.Entries)
+            foreach (var e in EffectiveEntries())
             {
                 if (!e.IsExpenseEntry || e.TimeUtc < fromUtc || !Match(ch, e.Character)) continue;
-                if (e.Source == EntrySources.Other)
+                if (e.Source is EntrySources.Other or EntrySources.Adjustment)
                 {
                     if (e.Kind == EntryKind.Sale) { oi += e.TotalGil; oic++; }
                     else { oo += e.TotalGil; ooc++; }
@@ -1311,8 +1406,11 @@ public sealed class Ledger
         foreach (var e in EntriesSnapshot().Where(e => Match(ch, e.Character)).OrderBy(e => e.TimeUtc))
         {
             var combined = e.ItemName == SpecialItems.MarketPurchaseBatch;
+            var kind = e.Source == EntrySources.Adjustment
+                ? (e.Kind == EntryKind.Sale ? "card.income" : "card.expenses")
+                : (e.Kind == EntryKind.Sale ? "kind.sale" : "kind.purchase");
             sb.Append(e.TimeUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")).Append(';')
-              .Append(e.Kind == EntryKind.Sale ? L.T("kind.sale") : L.T("kind.purchase")).Append(';')
+              .Append(L.T(kind)).Append(';')
               .Append(Csv(L.ItemName(e.ItemName))).Append(';')
               .Append(e.IsHq ? L.T("yes") : L.T("no")).Append(';')
               .Append(combined ? "" : e.Quantity.ToString()).Append(';')

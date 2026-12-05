@@ -74,10 +74,30 @@ public sealed class LedgerEntry
         return copy;
     }
 
-    internal LedgerEntry WithNote(string note)
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public EntryCorrection? Correction { get; set; }
+
+    internal LedgerEntry WithCorrection(EntryCorrection? correction)
     {
         var copy = (LedgerEntry)MemberwiseClone();
-        copy.Note = note;
+        copy.Correction = correction;
+        return copy;
+    }
+
+    internal LedgerEntry Effective()
+    {
+        if (Correction is not { } edit) return this;
+        var copy = (LedgerEntry)MemberwiseClone();
+        copy.TimeUtc = edit.TimeUtc ?? TimeUtc;
+        copy.Character = edit.Character ?? Character;
+        copy.Kind = edit.Kind ?? Kind;
+        copy.Source = edit.Source ?? Source;
+        copy.ItemName = edit.ItemName ?? ItemName;
+        copy.ItemId = edit.ItemId ?? ItemId;
+        copy.IsHq = edit.IsHq ?? IsHq;
+        copy.Quantity = edit.Quantity ?? Quantity;
+        copy.TotalGil = edit.TotalGil ?? TotalGil;
+        copy.Note = edit.Note ?? Note;
         return copy;
     }
 
@@ -90,7 +110,18 @@ public sealed class LedgerEntry
 
     /// <summary>Reparaturen, Teleports und sonstige Gil-Änderungen gehören in den Tab "Ausgaben".</summary>
     [JsonIgnore]
-    public bool IsExpenseEntry => Source is EntrySources.Repair or EntrySources.Teleport or EntrySources.Other || ItemName == SpecialItems.Repair;
+    public bool IsExpenseEntry => Source is EntrySources.Repair or EntrySources.Teleport or EntrySources.Other or EntrySources.Adjustment
+        || ItemName == SpecialItems.Repair;
+}
+
+public sealed record EntryCorrection(DateTime? TimeUtc, string? Character, EntryKind? Kind, string? Source,
+    string? ItemName, uint? ItemId, bool? IsHq, int? Quantity, long? TotalGil, string? Note);
+
+internal sealed record EntryFields(DateTime TimeUtc, string Character, EntryKind Kind, string Source,
+    string ItemName, uint ItemId, bool IsHq, int Quantity, long TotalGil, string Note)
+{
+    public static EntryFields From(LedgerEntry e) =>
+        new(e.TimeUtc, e.Character, e.Kind, e.Source, e.ItemName, e.ItemId, e.IsHq, e.Quantity, e.TotalGil, e.Note);
 }
 
 /// <summary>Gil-Stand eines Charakters (plus zuletzt bekannte Retainer-Gil) zu einem Zeitpunkt.</summary>
@@ -146,6 +177,16 @@ public readonly record struct Totals(long Income, long Expenses, int IncomeCount
     public long Net => Income - Expenses;
 }
 
+internal sealed record WalletObservation(long OpeningGil, DateTime OpeningUtc, GilSnapshot Latest, bool FromDailyBaseline)
+{
+    public long Change => Latest.Gil - OpeningGil;
+}
+
+internal sealed record CharacterReconciliation(string Character, Totals Totals, WalletObservation? Wallet, bool PartialCoverage)
+{
+    public long? Difference => Wallet?.Change - Totals.Net;
+}
+
 public sealed class ItemStat
 {
     public string Key { get; set; } = "";
@@ -174,6 +215,7 @@ public static class EntrySources
     public const string Teleport = "Teleport";
     public const string Other = "Other";
     public const string Manual = "Manual";
+    public const string Adjustment = "Adjustment";
 }
 
 /// <summary>Sonder-Markierungen in <see cref="LedgerEntry.ItemName"/> (stehen ebenfalls in ledger.json).</summary>
@@ -182,6 +224,7 @@ public static class SpecialItems
     public const string Repair = "@repair";
     public const string Teleport = "@teleport";
     public const string Other = "@other";
+    public const string Adjustment = "@adjustment";
     public const string MarketPurchaseBatch = "@market-purchase-batch";
     public const string RetainerPrefix = "@retainer:";
 
