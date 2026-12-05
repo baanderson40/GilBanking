@@ -86,7 +86,6 @@ internal static class L
         ["filter.details"] = A("Search details", "Details suchen", "Rechercher dans les détails"),
         ["entry.edit"] = A("Edit entry", "Eintrag bearbeiten", "Modifier l’entrée"),
         ["entry.delete"] = A("Delete entry", "Eintrag löschen", "Supprimer l’entrée"),
-        ["entry.hint"] = A("Shift + right-click a transaction to edit it.", "Umschalt + Rechtsklick bearbeitet einen Eintrag.", "Maj + clic droit pour modifier une transaction."),
         ["entry.localTime"] = A("Local time (YYYY-MM-DD HH:MM:SS)", "Ortszeit (JJJJ-MM-TT HH:MM:SS)", "Heure locale (AAAA-MM-JJ HH:MM:SS)"),
         ["entry.netChange"] = A("Change to recorded net: {0} gil", "Änderung des erfassten Saldos: {0} Gil", "Variation du solde net enregistré : {0} gils"),
         ["entry.invalid"] = A("Check the date, item, quantity, amount, and transaction type.",

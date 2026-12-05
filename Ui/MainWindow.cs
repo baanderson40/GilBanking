@@ -531,7 +531,6 @@ public sealed class MainWindow : Window
 
     private void DrawRetainerHistory(List<LedgerEntry> sales, List<(string Character, string Retainer)> retainers)
     {
-        TextDimWrapped(L.T("entry.hint"));
         if (!BeginRetainerMarketTable("##retainer_market_history",
             ("col.item", 0), ("filter.quality", 58), ("col.qty", 44), ("retmarket.net", 92), ("retmarket.retainer", 100),
             ("retmarket.world", 96), ("col.time", 132), ("retmarket.evidence", 104))) return;
@@ -741,7 +740,7 @@ public sealed class MainWindow : Window
         {
             if (!ImGui.TableSetColumnIndex(column)) continue;
             ImGui.PushID(column);
-            var label = ImGui.TableGetColumnName(column);
+            var label = TableHeaderLabel(column);
             var filter = Array.Find(filters, f => f.Column == column);
             if (filter.DrawPopup != null)
                 DrawHeaderWithArrow(label, filter.Active, FontAwesomeIcon.CaretDown);
@@ -769,7 +768,7 @@ public sealed class MainWindow : Window
                     ImGui.EndPopup();
                 }
             }
-            else if (sort != null && !label.StartsWith("##", StringComparison.Ordinal) && ImGui.IsItemClicked())
+            else if (sort != null && label.Length > 0 && !label.StartsWith("##", StringComparison.Ordinal) && ImGui.IsItemClicked())
                 sort.Select(column);
             ImGui.PopID();
         }
@@ -777,6 +776,11 @@ public sealed class MainWindow : Window
         DrawColumnVisibility(columns, showVisibility);
         DrawColumnFitOption(filters, sort);
     }
+
+    private static string TableHeaderLabel(int column)
+        => (ImGui.TableGetColumnFlags(column) & ImGuiTableColumnFlags.NoHeaderLabel) != 0
+            ? ""
+            : ImGui.TableGetColumnName(column);
 
     private static void DrawColumnVisibility(int count, bool open)
     {
@@ -838,7 +842,7 @@ public sealed class MainWindow : Window
             var column = new ImGuiTableColumnPtr(table.Columns.Data + i);
             if ((column.Flags & ImGuiTableColumnFlags.NoResize) != 0 || !column.IsEnabled) continue;
 
-            var header = ImGui.TableGetColumnName(i);
+            var header = TableHeaderLabel(i);
             var headerWidth = header.StartsWith("##", StringComparison.Ordinal) ? 0 : ImGui.CalcTextSize(header).X;
             if (sort?.Column == i || filters.Any(f => f.Column == i))
                 headerWidth += ImGui.GetFontSize() + ImGui.GetStyle().CellPadding.X;
@@ -894,7 +898,7 @@ public sealed class MainWindow : Window
         if (!ImGui.IsItemHovered()) return;
         var clipped = (rightAlign ? textWidth : ImGui.CalcTextSize(value).X) > availableWidth;
         if (!string.IsNullOrEmpty(detail))
-            ImGui.SetTooltip(clipped || showValueWithDetail ? $"{value}\n{detail}" : detail);
+            ImGui.SetTooltip(detail != value && (clipped || showValueWithDetail) ? $"{value}\n{detail}" : detail);
         else if (clipped)
             ImGui.SetTooltip(value);
     }
@@ -1074,7 +1078,6 @@ public sealed class MainWindow : Window
             new("card.profit", Ui.Signed(sold - bought), Ui.SignColor(sold - bought)),
             new("filter.transactions", Ui.Gil(matching.Count(MatchesType)), Ui.Accent));
         var rows = matching.Where(MatchesType).ToList();
-        TextDimWrapped(L.T("entry.hint"));
 
         var sources = all.Select(e => e.Source).Distinct().OrderBy(e => L.Source(e)).ToList();
         if (salesSource is { } selectedSource && !sources.Contains(selectedSource))
@@ -1153,7 +1156,7 @@ public sealed class MainWindow : Window
             ImGui.TableSetupColumn(L.T("col.total"), ImGuiTableColumnFlags.WidthFixed, 105 * s);
             ImGui.TableSetupColumn(L.T("col.char"), ImGuiTableColumnFlags.WidthStretch, 1.6f);
             ImGui.TableSetupColumn(L.T("col.source"), ImGuiTableColumnFlags.WidthFixed, 105 * s);
-            ImGui.TableSetupColumn("##actions", ImGuiTableColumnFlags.WidthFixed, 28 * s);
+            ImGui.TableSetupColumn(L.T("table.actions"), ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoHeaderLabel, 28 * s);
             FilterHeaders(9, salesSort,
                 (1, kindFilter != 0, () => FilterOptions(KindFilters(), ref kindFilter)),
                 (2, search.Length != 0, () => FilterSearch("##search", "sales.search", ref search)),
@@ -1535,7 +1538,6 @@ public sealed class MainWindow : Window
                 L.F("exp.count", category.Count));
         }).ToArray());
         ImGui.TextWrapped(L.T("exp.hint"));
-        TextDimWrapped(L.T("entry.hint"));
         ImGui.Spacing();
 
         Guid? toDelete = null;
@@ -1546,7 +1548,7 @@ public sealed class MainWindow : Window
             ImGui.TableSetupColumn(L.T("col.total"), ImGuiTableColumnFlags.WidthFixed, 115 * s);
             ImGui.TableSetupColumn(L.T("col.details"), ImGuiTableColumnFlags.WidthStretch, 4f);
             ImGui.TableSetupColumn(L.T("col.char"), ImGuiTableColumnFlags.WidthStretch, 1.6f);
-            ImGui.TableSetupColumn("##actions", ImGuiTableColumnFlags.WidthFixed, 28 * s);
+            ImGui.TableSetupColumn(L.T("table.actions"), ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoHeaderLabel, 28 * s);
             FilterHeaders(6, expensesSort,
                 (1, expenseType != 0, () => FilterOptions([L.T("all"), .. cards.Select(L.T)], ref expenseType)),
                 (3, expenseSearch.Length != 0, () => FilterSearch("##search", "filter.details", ref expenseSearch)));
@@ -1571,7 +1573,7 @@ public sealed class MainWindow : Window
                 ImGui.TableNextColumn();
                 ImGui.TextColored(income ? Ui.Good : Ui.Bad, (income ? "+" : "-") + Ui.Gil(e.TotalGil));
                 ImGui.TableNextColumn();
-                DrawTableCell(string.IsNullOrEmpty(e.Note) ? "–" : e.Note, Ui.Dim, e.Note, showValueWithDetail: true);
+                DrawTableCell(string.IsNullOrEmpty(e.Note) ? "–" : e.Note, Ui.Dim, e.Note);
                 ImGui.TableNextColumn();
                 ImGui.TextColored(Ui.Dim, e.Character);
                 if (ImGui.TableNextColumn()) EntryActions(e, ref toDelete);
@@ -2039,7 +2041,6 @@ public sealed class MainWindow : Window
         ImGui.Spacing();
         ImGui.TextUnformatted(L.T("reconcile.adjustments"));
         var title = L.T("reconcile.removeAdjustment") + "###reconcile_adjustment_remove";
-        TextDimWrapped(L.T("entry.hint"));
         LedgerEntry? toRemove = null;
         foreach (var entry in adjustments)
         {
