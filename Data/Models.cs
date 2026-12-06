@@ -84,6 +84,16 @@ public sealed class LedgerEntry
         return copy;
     }
 
+    internal LedgerEntry WithPurchaseItem(LedgerEntry log)
+    {
+        var copy = (LedgerEntry)MemberwiseClone();
+        copy.ItemId = log.ItemId;
+        copy.ItemName = log.ItemName;
+        copy.IsHq = log.IsHq;
+        copy.Quantity = log.Quantity;
+        return copy;
+    }
+
     internal LedgerEntry Effective()
     {
         if (Correction is not { } edit) return this;

@@ -43,6 +43,7 @@ public sealed class Plugin : IDalamudPlugin
         IGameInteropProvider interop,
         IDataManager dataManager,
         IGameGui gameGui,
+        IToastGui toastGui,
         IPluginLog log)
     {
         PluginInterface = pluginInterface;
@@ -82,7 +83,7 @@ public sealed class Plugin : IDalamudPlugin
         localMarket = new LocalMarket(cfgDir, config);
         market = new UniversalisClient(prices);
         marketReader = new MarketReader(framework, gameGui, objectTable, config, localMarket);
-        tracker = new GilTracker(framework, chatGui, objectTable, condition, clientState, gameGui, dataManager, ledger, config);
+        tracker = new GilTracker(framework, chatGui, objectTable, condition, clientState, gameGui, toastGui, dataManager, ledger, config);
         chatTracker = new ChatTracker(chatGui, dataManager, ledger, config, tracker.CurrentKey);
         chatTracker.SaleNoticeObserved += tracker.CaptureRetainer;
         chatTracker.BuybackObserved += tracker.ObserveBuybackNotice;

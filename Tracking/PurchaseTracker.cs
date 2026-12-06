@@ -10,8 +10,13 @@ internal sealed class PurchaseTracker(Ledger ledger)
     // Match the lifetime of the shop context used to classify a delayed wallet update.
     private static readonly TimeSpan MatchWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan MaximumBatchWindow = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan MarketReturnWindow = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan MarketDebitHold = TimeSpan.FromSeconds(7);
+    private static readonly TimeSpan MarketEvidenceLifetime = TimeSpan.FromSeconds(10);
     private readonly object sync = new();
     private readonly Dictionary<(string Character, string Source, EntryKind Kind), List<Observation>> pending = new();
+    private readonly List<(string Character, DateTime At)> marketErrors = new();
+    private readonly List<(string Character, DateTime At)> marketConfirmations = new();
 
     private sealed record Observation(LedgerEntry Entry, bool FromLog, bool FromBuybackNotice);
 
@@ -23,6 +28,41 @@ internal sealed class PurchaseTracker(Ledger ledger)
             if (!pending.TryGetValue(key, out var observations))
                 pending.Add(key, observations = new List<Observation>());
             observations.Add(new Observation(entry, fromLog, fromBuybackNotice));
+            if (fromLog && entry.Source == EntrySources.Market)
+                marketConfirmations.Add((entry.Character, entry.TimeUtc));
+        }
+    }
+
+    public void ObserveMarketError(string character, DateTime at)
+    {
+        lock (sync) marketErrors.Add((character, at));
+    }
+
+    public bool TryDiscardMarketReversal(Guid debitId, string character, long credit, DateTime creditAt)
+    {
+        lock (sync)
+        {
+            if (!pending.TryGetValue((character, EntrySources.Market, EntryKind.Purchase), out var observations))
+                return false;
+            var debit = observations.Find(o => !o.FromLog && o.Entry.Id == debitId);
+            if (debit == null || debit.Entry.TotalGil != credit || debit.Entry.TimeUtc >= creditAt ||
+                creditAt - debit.Entry.TimeUtc > MarketReturnWindow)
+                return false;
+
+            var start = debit.Entry.TimeUtc - MatchWindow;
+            var end = creditAt + MatchWindow;
+            // A nearby successful purchase makes it unsafe to attribute the wallet sample to the failure.
+            if (marketConfirmations.Any(log => log.Character == character && log.At >= start && log.At <= end) ||
+                observations.Any(o => o != debit && !o.FromLog && o.Entry.TimeUtc >= start && o.Entry.TimeUtc <= creditAt))
+                return false;
+
+            var errors = marketErrors.Where(error => error.Character == character && error.At >= start && error.At <= end)
+                .Take(2).ToList();
+            if (errors.Count != 1) return false;
+
+            observations.Remove(debit);
+            marketErrors.Remove(errors[0]);
+            return true;
         }
     }
 
@@ -30,6 +70,8 @@ internal sealed class PurchaseTracker(Ledger ledger)
     {
         lock (sync)
         {
+            marketErrors.RemoveAll(error => now - error.At > MarketEvidenceLifetime);
+            marketConfirmations.RemoveAll(log => now - log.At > MarketEvidenceLifetime);
             foreach (var key in pending.Keys.ToArray())
             {
                 var observations = pending[key];
@@ -48,8 +90,15 @@ internal sealed class PurchaseTracker(Ledger ledger)
                         (end < observations.Count && observations[end].Entry.TimeUtc - last <= MatchWindow);
                     if (!force && stillOpen && now - first < MaximumBatchWindow) break;
 
+                    var batch = observations.GetRange(0, end);
+                    // Keep wallet-only debits available until a possible credit has passed the Other-gil checks.
+                    if (!force && key.Source == EntrySources.Market && !batch.Any(o => o.FromLog) &&
+                        now - last < MarketDebitHold)
+                        break;
+
                     // Continuous activity must not hold later transactions indefinitely.
-                    Commit(observations.GetRange(0, end), key.Source, allowMarketMatch: !stillOpen || force);
+                    Commit(batch, key.Source, allowMarketMatch: !stillOpen || force, observations,
+                        force ? DateTime.MaxValue : now - BurstWindow);
                     observations.RemoveRange(0, end);
                 }
 
@@ -58,7 +107,8 @@ internal sealed class PurchaseTracker(Ledger ledger)
         }
     }
 
-    private void Commit(List<Observation> observations, string source, bool allowMarketMatch)
+    private void Commit(List<Observation> observations, string source, bool allowMarketMatch,
+        List<Observation> pendingBatch, DateTime settledThrough)
     {
         var logs = observations.Where(o => o.FromLog).Select(o => o.Entry).ToList();
         var wallet = observations.Where(o => !o.FromLog && !o.FromBuybackNotice).Select(o => o.Entry).ToList();
@@ -115,8 +165,38 @@ internal sealed class PurchaseTracker(Ledger ledger)
             return;
         }
 
+        if (wallet.Count > 1 && logs.Count > 0)
+        {
+            var nearbyWallet = pendingBatch.Where(o => !o.FromLog && !o.FromBuybackNotice).Select(o => o.Entry);
+            var nearbyLogs = pendingBatch.Where(o => o.FromLog).Select(o => o.Entry);
+            foreach (var (debit, log) in FindMarketPairs(nearbyWallet, nearbyLogs))
+            {
+                if (debit.TimeUtc > settledThrough || log.TimeUtc > settledThrough ||
+                    !wallet.Contains(debit) || !logs.Contains(log)) continue;
+                ledger.AddEntry(debit.WithPurchaseItem(log));
+                wallet.Remove(debit);
+                logs.Remove(log);
+            }
+        }
         foreach (var entry in wallet) ledger.AddEntry(entry);
         ledger.KeepUnresolvedPurchases(logs);
+    }
+
+    internal static List<(LedgerEntry Debit, LedgerEntry Log)> FindMarketPairs(
+        IEnumerable<LedgerEntry> debits, IEnumerable<LedgerEntry> logs)
+    {
+        var candidates = debits.Where(e => e.Source == EntrySources.Market && e.Kind == EntryKind.Purchase &&
+            e.TotalGil > 0 && e.ItemId == 0 && string.IsNullOrWhiteSpace(e.ItemName)).ToList();
+        var evidence = logs.Where(e => e.Source == EntrySources.Market && e.Kind == EntryKind.Purchase &&
+            e.ItemId > 0 && e.Quantity > 0 && !string.IsNullOrWhiteSpace(e.ItemName)).ToList();
+        var edges = (from log in evidence
+                     from debit in candidates
+                     where debit.Character == log.Character && (debit.TimeUtc - log.TimeUtc).Duration() <= BurstWindow
+                     select (Debit: debit, Log: log)).ToList();
+        var debitCounts = edges.ToLookup(pair => pair.Debit.Id);
+        var logCounts = edges.ToLookup(pair => pair.Log.Id);
+        return edges.Where(pair => debitCounts[pair.Debit.Id].Count() == 1 && logCounts[pair.Log.Id].Count() == 1)
+            .OrderBy(pair => pair.Debit.TimeUtc).ToList();
     }
 
     private static LedgerEntry WithTotal(LedgerEntry wallet, long total) => new()

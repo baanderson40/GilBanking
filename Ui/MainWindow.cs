@@ -30,6 +30,8 @@ public sealed class MainWindow : Window
     private string expenseSearch = "";
     private LedgerEntry? entryToEdit;
     private EntryEditor? entryEditor;
+    private List<(LedgerEntry Debit, LedgerEntry Log)> marketRepairPreview = new();
+    private bool marketRepairStale;
     private string? retainerWorld;
     private (string Character, string Retainer)? retainerFilter;
 
@@ -2459,6 +2461,7 @@ public sealed class MainWindow : Window
                 $"{e.TimeUtc:O} {e.Character} {e.Source} {e.Quantity} × {e.ItemName} (#{e.ItemId})")));
         ImGui.EndDisabled();
 
+        DrawMarketRepair();
         if (config.DebugChat)
         {
             foreach (var line in chat.Recent())
@@ -2469,5 +2472,44 @@ public sealed class MainWindow : Window
             foreach (var line in tracker.RecentGilChanges())
                 ImGui.TextColored(Ui.Dim, line);
         }
+    }
+
+    private void DrawMarketRepair()
+    {
+        var title = L.T("marketRepair.preview") + "###market_repair";
+        if (ImGui.Button(L.T("marketRepair.preview")))
+        {
+            marketRepairPreview = ledger.PreviewMarketRepair();
+            marketRepairStale = false;
+            ImGui.OpenPopup(title);
+        }
+        if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize)) return;
+
+        if (marketRepairPreview.Count == 0)
+            TextDimWrapped(L.T("marketRepair.none"));
+        else
+        {
+            TextDimWrapped(L.F("marketRepair.summary", marketRepairPreview.Count, Ui.Gil(marketRepairPreview.Sum(pair => pair.Debit.TotalGil))));
+            var scale = ImGuiHelpers.GlobalScale;
+            if (ImGui.BeginChild("##market_repair_matches", new Vector2(550 * scale,
+                    Math.Min(marketRepairPreview.Count, 8) * ImGui.GetTextLineHeightWithSpacing() + 12 * scale), true))
+            {
+                foreach (var (debit, log) in marketRepairPreview)
+                    ImGui.TextUnformatted($"{Ui.Timestamp(debit.TimeUtc)} · {debit.Character} · {log.Quantity} × {L.ItemName(log.ItemName)}" +
+                        $"{(log.IsHq ? " ★" : "")} · {Ui.Gil(debit.TotalGil)} gil");
+            }
+            ImGui.EndChild();
+            if (marketRepairStale) TextDimWrapped(L.T("marketRepair.stale"));
+            ImGui.BeginDisabled(marketRepairStale);
+            if (ImGui.Button(L.T("marketRepair.apply")))
+            {
+                marketRepairStale = !ledger.TryRepairMarketPurchases(marketRepairPreview);
+                if (!marketRepairStale) ImGui.CloseCurrentPopup();
+            }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+        }
+        if (ImGui.Button(L.T("payout.cancel"))) ImGui.CloseCurrentPopup();
+        ImGui.EndPopup();
     }
 }

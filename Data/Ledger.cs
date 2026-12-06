@@ -1053,6 +1053,31 @@ public sealed class Ledger
         lock (sync) return Data.UnresolvedPurchaseEvidence.ToList();
     }
 
+    internal List<(LedgerEntry Debit, LedgerEntry Log)> PreviewMarketRepair()
+    {
+        lock (sync)
+            return PurchaseTracker.FindMarketPairs(Data.Entries, Data.UnresolvedPurchaseEvidence)
+                .Where(pair => pair.Debit.Correction == null).ToList();
+    }
+
+    internal bool TryRepairMarketPurchases(IReadOnlyList<(LedgerEntry Debit, LedgerEntry Log)> preview)
+    {
+        lock (sync)
+        {
+            if (preview.Count == 0 || !preview.SequenceEqual(PreviewMarketRepair())) return false;
+
+            var replacements = preview.ToDictionary(pair => pair.Debit.Id, pair => pair.Debit.WithPurchaseItem(pair.Log));
+            for (var i = 0; i < Data.Entries.Count; i++)
+            {
+                if (replacements.TryGetValue(Data.Entries[i].Id, out var entry)) Data.Entries[i] = entry;
+            }
+            var consumed = preview.Select(pair => pair.Log.Id).ToHashSet();
+            Data.UnresolvedPurchaseEvidence.RemoveAll(entry => consumed.Contains(entry.Id));
+            MarkDirty();
+            return true;
+        }
+    }
+
     /// <summary>
     /// Tauscht Sammelbeträge gegen Item-Einträge. Sind nicht mehr alle zu entfernenden Einträge vorhanden (wurden schon
     /// ersetzt oder gelöscht), passiert nichts und das Ergebnis ist false: so kann dieselbe Gil-Erhöhung nie doppelt gebucht werden.

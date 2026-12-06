@@ -6,6 +6,7 @@ using System.Text.Json;
 using Dalamud.Game.Chat;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.SubKinds;
+using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI.Arrays;
@@ -54,7 +55,7 @@ public sealed unsafe class GilTracker : IDisposable
     private readonly Dictionary<Type, (System.Reflection.PropertyInfo? IsNull, System.Reflection.PropertyInfo? IsVisible)> addonProps = new();
 
     // Sonstige Gil-Änderungen warten kurz, ob eine Retainer-Bewegung dazu passt (Ein-/Auszahlung).
-    private readonly List<(long Delta, DateTime At, string Note, string Key)> pendingOther = new();
+    private readonly List<(long Delta, DateTime At, string Note, string Key, Guid? MarketDebit)> pendingOther = new();
     private readonly List<(string Character, long Signed, DateTime At)> retainerMoves = new();
     private readonly TradeGilEvidence tradeGil = new();
 
@@ -64,6 +65,7 @@ public sealed unsafe class GilTracker : IDisposable
     private readonly ICondition condition;
     private readonly IClientState clientState;
     private readonly IGameGui gameGui;
+    private readonly IToastGui toastGui;
     private readonly IDataManager data;
     private readonly Ledger ledger;
     private readonly PurchaseTracker purchases;
@@ -79,6 +81,7 @@ public sealed unsafe class GilTracker : IDisposable
     private DateTime nextFast = DateTime.MinValue;
     private long fastLast = -1;
     private int fastZeroStrikes;
+    private Guid? previousMarketDebit;
     private readonly List<string> recentGil = new();
     private static readonly string[] PurchaseAddons = { "Shop", "InclusionShop", "ItemSearch", "ItemSearchResult" };
     private static readonly string[] RetainerCaptureAddons =
@@ -110,7 +113,7 @@ public sealed unsafe class GilTracker : IDisposable
     public bool HasSession { get; private set; }
 
     public GilTracker(IFramework framework, IChatGui chat, IObjectTable objectTable, ICondition condition, IClientState clientState,
-                      IGameGui gameGui, IDataManager data, Ledger ledger, Configuration config)
+                      IGameGui gameGui, IToastGui toastGui, IDataManager data, Ledger ledger, Configuration config)
     {
         this.framework = framework;
         this.chat = chat;
@@ -118,6 +121,7 @@ public sealed unsafe class GilTracker : IDisposable
         this.condition = condition;
         this.clientState = clientState;
         this.gameGui = gameGui;
+        this.toastGui = toastGui;
         this.data = data;
         this.ledger = ledger;
         purchases = new PurchaseTracker(ledger);
@@ -125,6 +129,7 @@ public sealed unsafe class GilTracker : IDisposable
         framework.Update += OnUpdate;
         chat.LogMessage += ObserveTransactionLog;
         chat.LogMessage += CapturePurchaseLog;
+        toastGui.ErrorToast += OnErrorToast;
     }
 
     /// <summary>Letzte erkannte Gil-Änderungen mit offenen Fenstern (für die Fehlersuche).</summary>
@@ -173,6 +178,21 @@ public sealed unsafe class GilTracker : IDisposable
 
     private bool IsPurchaseCaptureActive(DateTime now)
         => now < purchaseCaptureUntil && purchaseCapture.Count < PurchaseCaptureLimit;
+
+    private void OnErrorToast(ref SeString message, ref bool isHandled)
+    {
+        var text = message.TextValue.Trim();
+        if (text != "Unable to complete market transaction.") return;
+
+        var now = DateTime.UtcNow;
+        if (config.TrackMarketBuys && CurrentKey() is { } character)
+            purchases.ObserveMarketError(character, now);
+        lock (purchaseCaptureLock)
+        {
+            if (!captureTrade && !captureRetainers && IsPurchaseCaptureActive(now))
+                purchaseCapture.Add($"{now:HH:mm:ss.fff} ERROR TOAST {text}");
+        }
+    }
 
     internal void ObserveBuybackNotice(LedgerEntry entry) => purchases.Observe(entry, fromLog: false, fromBuybackNotice: true);
 
@@ -505,7 +525,11 @@ public sealed unsafe class GilTracker : IDisposable
         var player = objectTable.LocalPlayer;
         var loading = condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51];
         ResolveTeleportExpense(now, loading);
-        if (!ObserveTeleport(now, player, loading)) return;
+        if (!ObserveTeleport(now, player, loading))
+        {
+            previousMarketDebit = null;
+            return;
+        }
 
         PollAddons(now);
         ProcessPendingOther(now);
@@ -621,6 +645,8 @@ public sealed unsafe class GilTracker : IDisposable
 
     private void OnGilChanged(long delta, DateTime now)
     {
+        var marketDebit = previousMarketDebit;
+        previousMarketDebit = null;
         var open = OpenAddons(now);
         var hovered = NormalizeItemId(gameGui.HoveredItem);
 
@@ -720,7 +746,7 @@ public sealed unsafe class GilTracker : IDisposable
         {
             if (config.TrackMarketBuys)
             {
-                purchases.Observe(new LedgerEntry
+                var debit = new LedgerEntry
                 {
                     Kind = EntryKind.Purchase,
                     TimeUtc = now,
@@ -728,7 +754,9 @@ public sealed unsafe class GilTracker : IDisposable
                     TotalGil = total,
                     Character = key,
                     Source = EntrySources.Market,
-                }, fromLog: false);
+                };
+                purchases.Observe(debit, fromLog: false);
+                previousMarketDebit = debit.Id;
             }
             return;
         }
@@ -758,8 +786,9 @@ public sealed unsafe class GilTracker : IDisposable
         }
 
         // Alles andere (Quests, Post, Handel, Gegenstände …): kurz warten, ob eine Retainer-Bewegung dazu passt, dann als "Sonstiges" erfassen.
-        if (config.TrackOtherGil)
-            pendingOther.Add((delta, now, shown.Count > 0 ? string.Join(", ", shown) : "", key));
+        var possibleReturn = delta > 0 ? marketDebit : null;
+        if (config.TrackOtherGil || possibleReturn.HasValue)
+            pendingOther.Add((delta, now, shown.Count > 0 ? string.Join(", ", shown) : "", key, possibleReturn));
     }
 
     private void ProcessPendingOther(DateTime now)
@@ -785,6 +814,9 @@ public sealed unsafe class GilTracker : IDisposable
 
             if (withdrawal) continue;
             if (p.Delta > 0 && ConsumeDirectSaleCredit(p.Key, p.Delta, p.At)) continue;
+            var partner = tradeGil.TryMatch(p.Key, p.Delta, p.At, now);
+            if (partner == null && p.MarketDebit is Guid debit && purchases.TryDiscardMarketReversal(debit, p.Key, p.Delta, p.At))
+                continue;
             if (!config.TrackOtherGil) continue;
 
             ledger.AddEntry(new LedgerEntry
@@ -795,9 +827,9 @@ public sealed unsafe class GilTracker : IDisposable
                 TotalGil = Math.Abs(p.Delta),
                 Character = p.Key,
                 Source = EntrySources.Other,
-                Note = tradeGil.TryMatch(p.Key, p.Delta, p.At, now) is { } partner
+                Note = partner != null
                     ? L.F(p.Delta > 0 ? "trade.received" : "trade.sent", Ui.Gil(Math.Abs(p.Delta)), partner)
-                    : NoteFor(p),
+                    : NoteFor(p.At, p.Note),
             });
         }
         directSaleCredits.RemoveAll(c => (now - c.At).TotalSeconds > 6);
@@ -834,10 +866,10 @@ public sealed unsafe class GilTracker : IDisposable
     }
 
     /// <summary>Beschriftung: die passende Systemmeldung (z. B. Pflichtinstanz-Belohnung), sonst die offenen Fenster.</summary>
-    private static string NoteFor((long Delta, DateTime At, string Note, string Key) p)
+    private static string NoteFor(DateTime at, string fallback)
     {
-        var msgs = GilMessages.Near(p.At, 5);
-        return msgs.Count > 0 ? string.Join("  |  ", msgs) : p.Note;
+        var msgs = GilMessages.Near(at, 5);
+        return msgs.Count > 0 ? string.Join("  |  ", msgs) : fallback;
     }
 
     // ---------- Fenster-Beobachtung ----------
@@ -961,6 +993,7 @@ public sealed unsafe class GilTracker : IDisposable
         framework.Update -= OnUpdate;
         chat.LogMessage -= ObserveTransactionLog;
         chat.LogMessage -= CapturePurchaseLog;
+        toastGui.ErrorToast -= OnErrorToast;
         purchases.Flush(DateTime.UtcNow, force: true);
         SaveTeleportExpense();
     }
