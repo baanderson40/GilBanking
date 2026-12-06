@@ -736,6 +736,7 @@ public sealed class MainWindow : Window
     private static void FilterHeaders(int columns, ColumnSort? sort, params (int Column, bool Active, Action DrawPopup)[] filters)
     {
         var showVisibility = false;
+        var fitColumns = DrawColumnFitOption();
         ImGui.TableSetupScrollFreeze(0, 1);
         ImGui.TableNextRow(ImGuiTableRowFlags.Headers);
         for (var column = 0; column < columns; column++)
@@ -776,7 +777,7 @@ public sealed class MainWindow : Window
         }
 
         DrawColumnVisibility(columns, showVisibility);
-        DrawColumnFitOption(filters, sort);
+        if (fitColumns) FitColumns(filters, sort);
     }
 
     private static string TableHeaderLabel(int column)
@@ -823,22 +824,26 @@ public sealed class MainWindow : Window
         if (changed >= 0) ImGui.TableSetColumnEnabled(changed, visible);
     }
 
-    private static unsafe void DrawColumnFitOption((int Column, bool Active, Action DrawPopup)[] filters, ColumnSort? sort)
+    private static bool DrawColumnFitOption()
     {
         var table = ImGuiP.GetCurrentTable();
         if ((table.Flags & ImGuiTableFlags.Resizable) == 0 || !table.IsContextPopupOpen)
-            return;
+            return false;
 
-        // Dear ImGui draws its built-in options first. Append to the same popup.
+        // The first table row triggers layout, which appends ImGui's sizing and visibility options.
         var popup = ImGuiP.ImHashStr("##ContextMenu", table.ID);
         if (!ImGuiP.BeginPopupEx(popup, ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar |
             ImGuiWindowFlags.NoSavedSettings))
-            return;
+            return false;
 
         var fit = ImGui.MenuItem(L.T("table.fitAll"));
         ImGui.EndPopup();
-        if (!fit) return;
+        return fit;
+    }
 
+    private static unsafe void FitColumns((int Column, bool Active, Action DrawPopup)[] filters, ColumnSort? sort)
+    {
+        var table = ImGuiP.GetCurrentTable();
         for (var i = 0; i < table.ColumnsCount; i++)
         {
             var column = new ImGuiTableColumnPtr(table.Columns.Data + i);
