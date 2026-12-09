@@ -19,6 +19,12 @@ public sealed class MainWindow : Window
 
     private string? charFilter; // null = alle Charaktere
     private int rangeIdx = 1;
+    private const int CustomRange = 4;
+    private (DateTime First, DateTime Last)? customDates;
+    private DateTime calendarMonth;
+    private DateTime? calendarFirst;
+    private DateTime? calendarLast;
+    private bool calendarRange;
 
     private string search = "";
     private int kindFilter;
@@ -191,11 +197,12 @@ public sealed class MainWindow : Window
         long Gil,
         long Retainer,
         long? WalletChange,
+        bool PartialWalletHistory,
         Totals Totals,
         List<(DateTime Day, long Income, long Expenses, long? WalletChange)> Daily,
         List<(DateTime T, double V)> Wealth);
 
-    private sealed record ReconcileView(DateTime FromUtc, List<CharacterReconciliation> Rows);
+    private sealed record ReconcileView(LedgerPeriod Period, List<CharacterReconciliation> Rows);
     private sealed record ReconcileDetails(List<(DateTime Day, long Income, long Expenses, long? WalletChange)> Days,
         List<LedgerEntry> Adjustments);
 
@@ -207,7 +214,7 @@ public sealed class MainWindow : Window
 
     private static string[] Ranges() => new[]
     {
-        L.T("range.today"), L.T("range.7"), L.T("range.30"), L.T("range.all"),
+        L.T("range.today"), L.T("range.7"), L.T("range.30"), L.T("range.all"), L.T("range.custom"),
     };
 
     private static string[] KindFilters() => new[]
@@ -240,7 +247,7 @@ public sealed class MainWindow : Window
 
     private string? SelectedChar() => charFilter;
 
-    private string BaseKey() => $"{ledger.Revision}|{charFilter ?? "*"}|{rangeIdx}|{Clock.TodayKey}|{L.Culture.Name}";
+    private string BaseKey() => $"{ledger.Revision}|{charFilter ?? "*"}|{rangeIdx}|{customDates}|{Clock.TodayKey}|{L.Culture.Name}";
 
     private static bool Contains(string? value, string search)
         => (value ?? "").Contains(search, StringComparison.OrdinalIgnoreCase);
@@ -338,13 +345,26 @@ public sealed class MainWindow : Window
         => (world == null || WorldOf(character) == world) &&
            (!retainer.HasValue || retainer.Value == (character, name));
 
-    private DateTime FromUtc() => rangeIdx switch
+    private LedgerPeriod SelectedPeriod() => rangeIdx switch
     {
         0 => Clock.TodayStartUtc, // lokaler Kalendertag; die übrigen Zeiträume sind gleitende Fenster
         1 => DateTime.UtcNow.AddDays(-7),
         2 => DateTime.UtcNow.AddDays(-30),
+        CustomRange when customDates is { } dates => LedgerPeriod.LocalDates(dates.First, dates.Last),
         _ => DateTime.MinValue,
     };
+
+    private string PeriodLabel(bool compact = false) => rangeIdx == CustomRange && customDates is { } dates
+        ? FormatDates(dates.First, dates.Last, compact)
+        : Ranges()[rangeIdx];
+
+    private static string FormatDates(DateTime first, DateTime last, bool compact)
+    {
+        var format = !compact || first.Year != last.Year
+            ? "d" : L.Culture.DateTimeFormat.MonthDayPattern.Replace("MMMM", "MMM", StringComparison.Ordinal);
+        var start = first.ToString(format, L.Culture);
+        return first == last ? start : $"{start} – {last.ToString(format, L.Culture)}";
+    }
 
     /// <summary>Eingabefeld für einen Speicherordner mit "Übernehmen" und "Standard".</summary>
     private static void StorePathRow(string id, string label, ref string input, ref string info, ref bool ok,
@@ -408,18 +428,35 @@ public sealed class MainWindow : Window
         DrawHeader();
         ImGui.Spacing();
 
-        if (ImGui.BeginTabBar("##gl_tabs"))
+        (string Key, Action Draw)[] tabs =
+        [
+            ("overview", DrawOverview), ("sales", DrawSales), ("items", DrawItems), ("expenses", DrawExpenses),
+            ("retainers", DrawRetainers), ("retainerMarket", DrawRetainerMarket), ("settings", DrawSettings),
+        ];
+        var style = ImGui.GetStyle();
+        var widths = tabs.Select(tab => MathF.Ceiling(ImGui.CalcTextSize(L.T($"tab.{tab.Key}")).X + 2 * style.FramePadding.X)).ToArray();
+        var spare = ImGui.GetContentRegionAvail().X - widths.Sum() - (tabs.Length - 1) * style.ItemInnerSpacing.X;
+        if (ImGui.BeginTabBar("##gl_tabs", ImGuiTabBarFlags.FittingPolicyScroll))
         {
-            if (ImGui.BeginTabItem(L.T("tab.overview") + "###gl_tab_overview")) { DrawOverview(); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem(L.T("tab.sales") + "###gl_tab_sales")) { DrawSales(); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem(L.T("tab.items") + "###gl_tab_items")) { DrawItems(); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem(L.T("tab.expenses") + "###gl_tab_expenses")) { DrawExpenses(); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem(L.T("tab.retainers") + "###gl_tab_retainers")) { DrawRetainers(); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem(L.T("tab.retainerMarket") + "###gl_tab_retainer_market")) { DrawRetainerMarket(); ImGui.EndTabItem(); }
-
-            var flags = selectSettings ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
+            var tabBar = ImGui.GetCurrentContext().CurrentTabBar;
+            var tabPadding = tabBar.FramePadding;
+            var space = Math.Max(0, spare);
+            for (var i = 0; i < tabs.Length; i++)
+            {
+                var (key, draw) = tabs[i];
+                var id = key == "retainerMarket" ? "retainer_market" : key;
+                var flags = key == "settings" && selectSettings ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
+                var extra = MathF.Floor(space * (i + 1) / tabs.Length) - MathF.Floor(space * i / tabs.Length);
+                ImGui.SetNextItemWidth(widths[i] + extra);
+                // ImGui positions tab labels from the bar's cached left padding.
+                tabBar.FramePadding = new Vector2(tabPadding.X + MathF.Floor(extra / 2), tabPadding.Y);
+                var selected = ImGui.BeginTabItem(L.T($"tab.{key}") + $"###gl_tab_{id}", flags);
+                tabBar.FramePadding = tabPadding;
+                if (!selected) continue;
+                draw();
+                ImGui.EndTabItem();
+            }
             selectSettings = false;
-            if (ImGui.BeginTabItem(L.T("tab.settings") + "###gl_tab_settings", flags)) { DrawSettings(); ImGui.EndTabItem(); }
 
             ImGui.EndTabBar();
         }
@@ -430,7 +467,7 @@ public sealed class MainWindow : Window
     private void DrawRetainerMarket()
     {
         var character = SelectedChar();
-        var from = FromUtc();
+        var period = SelectedPeriod();
         var snapshots = ledger.RetainerMarketSnapshots().Where(s => character == null || s.Character == character).ToList();
         var sales = retainerSalesCache.Get(BaseKey(), () => ledger.EntriesSnapshot()
             .Where(e => e.Source == EntrySources.Retainer && e.Kind == EntryKind.Sale &&
@@ -465,7 +502,7 @@ public sealed class MainWindow : Window
         }
         if (ImGui.BeginTabItem(L.T("retmarket.history")))
         {
-            var rows = sales.Where(e => e.TimeUtc >= from && MatchesRetainer(e.Character, RetainerOf(e), marketWorld, marketRetainer) &&
+            var rows = sales.Where(e => period.Contains(e.TimeUtc) && MatchesRetainer(e.Character, RetainerOf(e), marketWorld, marketRetainer) &&
                 MatchesQuality(e.ItemId == 0 && !e.IsHq ? null : e.IsHq, marketQuality) &&
                 (marketEvidence == 0 || RetainerEvidence(e) == marketEvidence) && Contains(L.ItemName(e.ItemName), marketSearch)).ToList();
             var unitemized = rows.Where(e => SpecialItems.IsRetainerLump(e.ItemName)).ToList();
@@ -913,24 +950,167 @@ public sealed class MainWindow : Window
     private void DrawHeader()
     {
         var s = ImGuiHelpers.GlobalScale;
+        var name = tracker.CharacterKey ?? L.T("header.notLoggedIn");
+        var start = ImGui.GetCursorPosX();
+        var available = ImGui.GetContentRegionAvail().X;
+        var gap = ImGui.GetStyle().ItemSpacing.X;
+        var characterLabel = L.T("header.character");
+        var periodLabel = L.T("header.period");
+        var periodWidth = 120 * s;
+        var periodGroup = ImGui.CalcTextSize(periodLabel).X + gap + periodWidth;
+        var characterFixed = ImGui.CalcTextSize(characterLabel).X + gap;
+        var nameSpace = available - characterFixed - 120 * s - periodGroup - 3 * gap;
+        if (nameSpace >= 110 * s)
+        {
+            var nameWidth = Math.Min(ImGui.CalcTextSize(name).X, Math.Min(nameSpace, available * 0.33f));
+            var nameOrigin = ImGui.GetCursorPosX();
+            ImGui.TextColored(Ui.Dim, Ellipsize(name, nameWidth));
+            if (ImGui.IsItemHovered() && ImGui.CalcTextSize(name).X > nameWidth) ImGui.SetTooltip(name);
+            ImGui.SameLine(nameOrigin + nameWidth + 2 * gap);
+        }
+        else
+        {
+            ImGui.TextColored(Ui.Dim, Ellipsize(name, available));
+            if (ImGui.IsItemHovered() && ImGui.CalcTextSize(name).X > available) ImGui.SetTooltip(name);
+        }
 
-        ImGui.TextColored(Ui.Accent, "Gil-Banking");
-        ImGui.SameLine();
-        ImGui.TextColored(Ui.Dim, tracker.CharacterKey != null ? $"· {tracker.CharacterKey}" : $"· {L.T("header.notLoggedIn")}");
-
+        var wrapFilters = available < characterFixed + 100 * s + periodGroup + 2 * gap;
+        var characterWidth = Math.Max(1, start + available - ImGui.GetCursorPosX() - characterFixed -
+            (wrapFilters ? 0 : periodGroup + gap));
         var items = new List<string> { L.T("all") };
         items.AddRange(charsCache.Get(ledger.Revision.ToString(), ledger.Characters, 5000));
-        var idx = charFilter == null ? 0 : Math.Max(0, items.IndexOf(charFilter));
-
-        ImGui.SameLine(0, 24 * s);
-        ImGui.TextColored(Ui.Dim, L.T("header.character"));
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Ui.Dim, characterLabel);
         ImGui.SameLine();
-        if (Combo("##gl_char", 230 * s, items, ref idx)) charFilter = idx == 0 ? null : items[idx];
+        ImGui.SetNextItemWidth(characterWidth);
+        var character = charFilter ?? items[0];
+        if (ImGui.BeginCombo("##gl_char", Ellipsize(character, characterWidth - ImGui.GetFrameHeight() - 2 * gap)))
+        {
+            for (var i = 0; i < items.Count; i++)
+                if (ImGui.Selectable(items[i], charFilter == (i == 0 ? null : items[i])))
+                    charFilter = i == 0 ? null : items[i];
+            ImGui.EndCombo();
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(character);
 
-        ImGui.SameLine(0, 16 * s);
-        ImGui.TextColored(Ui.Dim, L.T("header.period"));
+        if (!wrapFilters) ImGui.SameLine(start + available - periodGroup);
+        else ImGui.SetCursorPosX(start + Math.Max(0, available - periodGroup));
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Ui.Dim, periodLabel);
         ImGui.SameLine();
-        Combo("##gl_range", 120 * s, Ranges(), ref rangeIdx);
+        ImGui.SetNextItemWidth(periodWidth);
+        var openCalendar = false;
+        if (ImGui.BeginCombo("##gl_range", Ellipsize(PeriodLabel(compact: true), periodWidth - ImGui.GetFrameHeight() - 2 * gap)))
+        {
+            var ranges = Ranges();
+            for (var i = 0; i < ranges.Length; i++)
+            {
+                if (!ImGui.Selectable(ranges[i], rangeIdx == i)) continue;
+                if (i == CustomRange) openCalendar = true;
+                else rangeIdx = i;
+            }
+            ImGui.EndCombo();
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(PeriodLabel());
+        DrawCalendar(openCalendar);
+    }
+
+    private static string Ellipsize(string text, float width)
+    {
+        if (ImGui.CalcTextSize(text).X <= width) return text;
+        for (var length = text.Length - 1; length > 0; length--)
+        {
+            if (char.IsHighSurrogate(text[length - 1])) continue;
+            var shortened = text[..length] + "…";
+            if (ImGui.CalcTextSize(shortened).X <= width) return shortened;
+        }
+        return "…";
+    }
+
+    private void DrawCalendar(bool open)
+    {
+        var title = L.T("range.custom") + "###gilbanking_calendar";
+        var today = DateTime.Today;
+        if (open)
+        {
+            var dates = customDates ?? (today, today);
+            calendarFirst = dates.Item1;
+            calendarLast = dates.Item2;
+            calendarRange = dates.Item1 != dates.Item2;
+            calendarMonth = new DateTime(dates.Item1.Year, dates.Item1.Month, 1);
+            ImGui.OpenPopup(title);
+        }
+        if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize)) return;
+
+        if (ImGui.RadioButton(L.T("calendar.single"), !calendarRange))
+        {
+            calendarRange = false;
+            calendarLast = calendarFirst;
+        }
+        ImGui.SameLine();
+        if (ImGui.RadioButton(L.T("calendar.range"), calendarRange)) calendarRange = true;
+        TextDimWrapped(L.T(calendarRange ? "calendar.pickRange" : "calendar.pickDay"));
+
+        ImGui.BeginDisabled(calendarMonth.Year == 1 && calendarMonth.Month == 1);
+        if (ImGui.ArrowButton("##previous_month", ImGuiDir.Left)) calendarMonth = calendarMonth.AddMonths(-1);
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        ImGui.TextUnformatted(calendarMonth.ToString("Y", L.Culture));
+        ImGui.SameLine();
+        ImGui.BeginDisabled(calendarMonth >= new DateTime(today.Year, today.Month, 1));
+        if (ImGui.ArrowButton("##next_month", ImGuiDir.Right)) calendarMonth = calendarMonth.AddMonths(1);
+        ImGui.EndDisabled();
+
+        var firstWeekday = (int)L.Culture.DateTimeFormat.FirstDayOfWeek;
+        var offset = ((int)calendarMonth.DayOfWeek - firstWeekday + 7) % 7;
+        var count = DateTime.DaysInMonth(calendarMonth.Year, calendarMonth.Month);
+        var cellWidth = Math.Max(32 * ImGuiHelpers.GlobalScale, ImGui.GetFrameHeight());
+        if (ImGui.BeginTable("##calendar_days", 7, ImGuiTableFlags.SizingFixedSame))
+        {
+            for (var i = 0; i < 7; i++)
+                ImGui.TableSetupColumn(L.Culture.DateTimeFormat.GetAbbreviatedDayName((DayOfWeek)((firstWeekday + i) % 7)),
+                    ImGuiTableColumnFlags.WidthFixed, cellWidth);
+            ImGui.TableHeadersRow();
+            for (var i = 0; i < 42; i++)
+            {
+                if (!ImGui.TableNextColumn()) continue;
+                var dayOfMonth = i - offset + 1;
+                if (dayOfMonth < 1 || dayOfMonth > count) continue;
+                var day = calendarMonth.AddDays(dayOfMonth - 1);
+                var selected = calendarFirst is { } first && day >= first && day <= (calendarLast ?? first);
+                ImGui.BeginDisabled(day > today);
+                if (ImGui.Selectable(dayOfMonth.ToString(L.Culture) + $"##day_{dayOfMonth}", selected,
+                    ImGuiSelectableFlags.DontClosePopups))
+                {
+                    if (!calendarRange) calendarFirst = calendarLast = day;
+                    else if (calendarFirst == null || calendarLast.HasValue)
+                    {
+                        calendarFirst = day;
+                        calendarLast = null;
+                    }
+                    else if (day < calendarFirst.Value)
+                    {
+                        calendarLast = calendarFirst;
+                        calendarFirst = day;
+                    }
+                    else calendarLast = day;
+                }
+                ImGui.EndDisabled();
+            }
+            ImGui.EndTable();
+        }
+
+        ImGui.BeginDisabled(!calendarFirst.HasValue || !calendarLast.HasValue);
+        if (ImGui.Button(L.T("paths.apply")) && calendarFirst is { } begin && calendarLast is { } end)
+        {
+            customDates = (begin, end);
+            rangeIdx = CustomRange;
+            ImGui.CloseCurrentPopup();
+        }
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (ImGui.Button(L.T("payout.cancel"))) ImGui.CloseCurrentPopup();
+        ImGui.EndPopup();
     }
 
     // ---------- Übersicht ----------
@@ -938,26 +1118,30 @@ public sealed class MainWindow : Window
     private void DrawOverview()
     {
         var ch = SelectedChar();
-        var from = FromUtc();
+        var range = SelectedPeriod();
 
         var d = overviewCache.Get(BaseKey(), () =>
         {
             var (g, r) = ledger.LatestWealth(ch);
+            var coverage = range.UntilUtc.HasValue ? ledger.GetReconciliation(ch, range) : null;
             return new OverviewData(
                 g, r,
-                ledger.GetWalletChange(ch, from),
-                ledger.GetTotals(ch, from),
-                ledger.GetDaily(ch, from),
-                ledger.GetWealthSeries(ch, from));
+                ledger.GetWalletChange(ch, range),
+                coverage?.Any(row => row.PartialCoverage || row.Wallet == null) == true,
+                ledger.GetTotals(ch, range),
+                ledger.GetDaily(ch, range),
+                ledger.GetWealthSeries(ch, range));
         });
 
         var totals = d.Totals;
-        var period = Ranges()[rangeIdx];
+        var period = PeriodLabel();
         Summary(new("card.gil", Ui.Gil(d.Gil), Ui.Gold, L.T("filter.currentBalance")),
             new("card.retainer", Ui.Gil(d.Retainer), Ui.Accent, L.T("card.retainerSub")),
             new("card.wealth", Ui.Gil(d.Gil + d.Retainer), Ui.Accent, L.T("filter.currentBalance")),
             new("card.walletChange", d.WalletChange is long change ? Ui.Signed(change) : "–",
-                Ui.SignColor(d.WalletChange.GetValueOrDefault()), period));
+                Ui.SignColor(d.WalletChange.GetValueOrDefault()), !range.UntilUtc.HasValue ? period
+                    : d.WalletChange == null ? L.T("reconcile.unavailable")
+                    : d.PartialWalletHistory ? L.T("reconcile.partial") : period));
 
         var avg = totals.SaleCount > 0 ? totals.Sales / totals.SaleCount : 0;
         Summary(new("card.income", Ui.Gil(totals.Income), Ui.Good, L.F("card.transactionCount", totals.IncomeCount)),
@@ -981,7 +1165,7 @@ public sealed class MainWindow : Window
     {
         var s = ImGuiHelpers.GlobalScale;
         var ch = SelectedChar();
-        var from = FromUtc();
+        var range = SelectedPeriod();
 
         var known = ledger.RetainerList(ch);
         var v = retainerCache.Get($"{BaseKey()}|{retainerWorld}|{retainerFilter}", () =>
@@ -990,7 +1174,7 @@ public sealed class MainWindow : Window
             var income = new Dictionary<string, (long Sum, DateTime Last)>();
             foreach (var e in ledger.EntriesSnapshot())
             {
-                if (e.Source != EntrySources.Retainer || e.Kind != EntryKind.Sale || e.TimeUtc < from) continue;
+                if (e.Source != EntrySources.Retainer || e.Kind != EntryKind.Sale || !range.Contains(e.TimeUtc)) continue;
                 if (ch != null && e.Character != ch) continue;
 
                 var rn = RetainerOf(e);
@@ -1014,7 +1198,7 @@ public sealed class MainWindow : Window
         });
 
         Summary(new("card.retainer", Ui.Gil(v.TotalGil), Ui.Gold, L.T("card.retainerSub")),
-            new("ret.sumIncome", Ui.Signed(v.TotalIncome), Ui.Good, Ranges()[rangeIdx]),
+            new("ret.sumIncome", Ui.Signed(v.TotalIncome), Ui.Good, PeriodLabel()),
             new("tab.retainers", Ui.Gil(v.Cards.Count), Ui.Accent));
         if (ImGui.BeginTable("##retainer_card_header", 3, ImGuiTableFlags.PadOuterX |
             ImGuiTableFlags.SizingStretchSame))
@@ -1068,11 +1252,11 @@ public sealed class MainWindow : Window
     {
         var s = ImGuiHelpers.GlobalScale;
         var ch = SelectedChar();
-        var from = FromUtc();
+        var range = SelectedPeriod();
         var kindNames = KindNames();
 
         var all = salesCache.Get(BaseKey(), () => ledger.EntriesSnapshot()
-            .Where(e => !e.IsExpenseEntry && e.TimeUtc >= from && (ch == null || e.Character == ch))
+            .Where(e => !e.IsExpenseEntry && range.Contains(e.TimeUtc) && (ch == null || e.Character == ch))
             .OrderByDescending(e => e.TimeUtc).ToList());
         var matching = all.Where(e => (salesSource == null || e.Source == salesSource) &&
             (Contains(L.ItemName(e.ItemName), search) ||
@@ -1529,10 +1713,10 @@ public sealed class MainWindow : Window
     {
         var s = ImGuiHelpers.GlobalScale;
         var ch = SelectedChar();
-        var from = FromUtc();
+        var range = SelectedPeriod();
 
         var all = expenseCache.Get(BaseKey(), () => ledger.EntriesSnapshot()
-            .Where(e => e.IsExpenseEntry && e.TimeUtc >= from && (ch == null || e.Character == ch))
+            .Where(e => e.IsExpenseEntry && range.Contains(e.TimeUtc) && (ch == null || e.Character == ch))
             .OrderByDescending(e => e.TimeUtc).ToList());
         var matching = all.Where(e => Contains(e.Note, expenseSearch)).ToList();
         var cards = new[] { "exp.cardRepair", "exp.cardTeleport", "exp.cardOut", "exp.cardIn" };
@@ -1744,10 +1928,10 @@ public sealed class MainWindow : Window
     {
         var s = ImGuiHelpers.GlobalScale;
         var ch = SelectedChar();
-        var from = FromUtc();
+        var range = SelectedPeriod();
 
         var stats = itemsCache.Get($"{BaseKey()}|{itemQuality}",
-            () => ledger.GetItemStats(ch, from, itemQuality == 0 ? null : itemQuality == 2));
+            () => ledger.GetItemStats(ch, range, itemQuality == 0 ? null : itemQuality == 2));
         var matching = stats.Where(it => Contains(L.ItemName(it.Name), itemSearch)).ToList();
         var sold = matching.Sum(it => it.SoldGil);
         var bought = matching.Sum(it => it.BoughtGil);
@@ -1863,12 +2047,12 @@ public sealed class MainWindow : Window
         var key = BaseKey();
         var view = reconcileCache.Get(key, () =>
         {
-            var from = FromUtc();
-            return new ReconcileView(from, ledger.GetReconciliation(SelectedChar(), from)
+            var range = SelectedPeriod();
+            return new ReconcileView(range, ledger.GetReconciliation(SelectedChar(), range)
                 .OrderByDescending(row => row.Difference is long difference ? Math.Abs((decimal)difference) : (decimal?)null).ToList());
         });
 
-        ImGui.TextUnformatted(Ranges()[rangeIdx]);
+        ImGui.TextUnformatted(PeriodLabel());
         if (view.Rows.Count == 0)
         {
             TextDimWrapped(L.T("reconcile.empty"));
@@ -1891,18 +2075,18 @@ public sealed class MainWindow : Window
 
         var expandedCharacter = reconcileCharacter;
         foreach (var row in view.Rows.Where(row => row.Difference != 0 || row.Character == expandedCharacter))
-            DrawReconcileCharacter(key, view.FromUtc, row);
+            DrawReconcileCharacter(key, view.Period, row);
 
         var matches = view.Rows.Where(row => row.Difference == 0 && row.Character != expandedCharacter).ToList();
         if (matches.Count > 0 && ImGui.CollapsingHeader(
                 L.F(matches.Count == 1 ? "reconcile.matchOne" : "reconcile.matchMany", matches.Count) + "###reconcile_matches"))
         {
             foreach (var row in matches)
-                DrawReconcileCharacter(key, view.FromUtc, row);
+                DrawReconcileCharacter(key, view.Period, row);
         }
     }
 
-    private void DrawReconcileCharacter(string key, DateTime fromUtc, CharacterReconciliation row)
+    private void DrawReconcileCharacter(string key, LedgerPeriod range, CharacterReconciliation row)
     {
         ImGui.PushID(row.Character);
         ImGui.TextColored(Ui.Accent, row.Character);
@@ -1921,12 +2105,12 @@ public sealed class MainWindow : Window
             expanded = !expanded;
         }
 
-        if (expanded) DrawReconcileDetails(key, fromUtc, row);
+        if (expanded) DrawReconcileDetails(key, range, row);
         ImGui.PopID();
         ImGui.Spacing();
     }
 
-    private void DrawReconcileDetails(string key, DateTime fromUtc, CharacterReconciliation row)
+    private void DrawReconcileDetails(string key, LedgerPeriod range, CharacterReconciliation row)
     {
         if (row.Wallet is { } wallet)
         {
@@ -1939,14 +2123,14 @@ public sealed class MainWindow : Window
         TextDimWrapped(L.F("reconcile.recorded", Ui.Gil(row.Totals.Income), Ui.Gil(row.Totals.Expenses), Ui.Signed(row.Totals.Net)));
 
         TextDimWrapped(L.T("reconcile.dailyHelp"));
-        var details = reconcileDetailsCache.Get($"{key}|{row.Character}|{fromUtc.Ticks}", () => new ReconcileDetails(
-            ledger.GetDaily(row.Character, fromUtc)
+        var details = reconcileDetailsCache.Get($"{key}|{row.Character}|{range.FromUtc.Ticks}|{range.UntilUtc?.Ticks}", () => new ReconcileDetails(
+            ledger.GetDaily(row.Character, range)
                 .Where(day => day.WalletChange.HasValue || day.Income != 0 || day.Expenses != 0).ToList(),
-            ledger.EntriesSnapshot().Where(e => e.Source == EntrySources.Adjustment && e.Character == row.Character && e.TimeUtc >= fromUtc)
+            ledger.EntriesSnapshot().Where(e => e.Source == EntrySources.Adjustment && e.Character == row.Character && range.Contains(e.TimeUtc))
                 .OrderByDescending(e => e.TimeUtc).ToList()));
         DrawReconcileDays(details.Days);
         DrawReconcileAdjustments(details.Adjustments);
-        DrawAdjustmentEditor(row.Character, fromUtc);
+        DrawAdjustmentEditor(row.Character, range);
     }
 
     private void DrawReconcileDays(List<(DateTime Day, long Income, long Expenses, long? WalletChange)> daily)
@@ -2013,7 +2197,7 @@ public sealed class MainWindow : Window
         return true;
     }
 
-    private void DrawAdjustmentEditor(string character, DateTime fromUtc)
+    private void DrawAdjustmentEditor(string character, LedgerPeriod range)
     {
         var title = L.T("reconcile.addAdjustment") + "###reconcile_adjustment_editor";
         if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize)) return;
@@ -2032,7 +2216,7 @@ public sealed class MainWindow : Window
             ImGui.BeginDisabled(!valid || adjustmentStale);
             if (ImGui.Button(L.T("payout.save")) && valid)
             {
-                adjustmentStale = !ledger.TryAddReconciliationAdjustment(character, draft.Day, fromUtc, draft.Difference, amount, adjustmentNote);
+                adjustmentStale = !ledger.TryAddReconciliationAdjustment(character, draft.Day, range, draft.Difference, amount, adjustmentNote);
                 if (!adjustmentStale) ImGui.CloseCurrentPopup();
             }
             ImGui.EndDisabled();

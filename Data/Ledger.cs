@@ -1128,10 +1128,10 @@ public sealed class Ledger
 
     private static bool Match(string? filter, string c) => filter == null || filter == c;
 
-    private static bool CountsInOverview(LedgerEntry entry, string? ch, DateTime fromUtc)
-        => !entry.PossibleDuplicatePayout && entry.TimeUtc >= fromUtc && Match(ch, entry.Character);
+    private static bool CountsInOverview(LedgerEntry entry, string? ch, LedgerPeriod period)
+        => !entry.PossibleDuplicatePayout && period.Contains(entry.TimeUtc) && Match(ch, entry.Character);
 
-    public Totals GetTotals(string? ch, DateTime fromUtc)
+    public Totals GetTotals(string? ch, LedgerPeriod period)
     {
         lock (sync)
         {
@@ -1139,7 +1139,7 @@ public sealed class Ledger
             int incomeCount = 0, expenseCount = 0, saleCount = 0;
             foreach (var e in EffectiveEntries())
             {
-                if (!CountsInOverview(e, ch, fromUtc)) continue;
+                if (!CountsInOverview(e, ch, period)) continue;
                 if (e.Kind == EntryKind.Sale)
                 {
                     income += e.TotalGil;
@@ -1160,27 +1160,29 @@ public sealed class Ledger
         }
     }
 
-    public List<(DateTime Day, long Income, long Expenses, long? WalletChange)> GetDaily(string? ch, DateTime fromUtc)
+    public List<(DateTime Day, long Income, long Expenses, long? WalletChange)> GetDaily(string? ch, LedgerPeriod period)
     {
         lock (sync)
         {
             var today = Clock.LocalDay(DateTime.UtcNow);
+            var fromUtc = period.FromUtc;
+            var last = period.UntilUtc is { } end ? Clock.LocalDay(end.AddTicks(-1)) : today;
             var first = fromUtc == DateTime.MinValue
-                ? EffectiveEntries().Where(e => CountsInOverview(e, ch, fromUtc))
+                ? EffectiveEntries().Where(e => CountsInOverview(e, ch, period))
                     .Select(e => Clock.LocalDay(e.TimeUtc))
                     .Concat(Data.Snapshots.Where(kv => Match(ch, kv.Key) && kv.Value.Count > 0)
                         .Select(kv => Clock.LocalDay(kv.Value[0].TimeUtc)))
                     .DefaultIfEmpty(today).Min()
                 : Clock.LocalDay(fromUtc);
-            var days = Math.Max(1, (today - first).Days + 1);
+            var days = Math.Max(1, (last - first).Days + 1);
             var income = new long[days];
             var expenses = new long[days];
 
             // Ein Durchlauf über alle Einträge statt einem pro Tag.
             foreach (var e in EffectiveEntries())
             {
-                if (!CountsInOverview(e, ch, fromUtc)) continue;
-                var idx = (int)(Clock.LocalDay(e.TimeUtc) - today).TotalDays + days - 1;
+                if (!CountsInOverview(e, ch, period)) continue;
+                var idx = (Clock.LocalDay(e.TimeUtc) - first).Days;
                 if (idx < 0 || idx >= days) continue;
                 if (e.Kind == EntryKind.Sale) income[idx] += e.TotalGil; else expenses[idx] += e.TotalGil;
             }
@@ -1195,14 +1197,14 @@ public sealed class Ledger
                 for (var i = 0; i < snapshots.Count; i++)
                 {
                     var snapshot = snapshots[i];
-                    if (snapshot.TimeUtc < fromUtc) continue;
+                    if (!period.Contains(snapshot.TimeUtc)) continue;
                     var day = Clock.LocalDay(snapshot.TimeUtc);
                     var index = (day - first).Days;
                     if (index < 0 || index >= days) continue;
 
                     if (hasTodayBaseline && day == today)
                     {
-                        if (i == snapshots.Count - 1)
+                        if (i == snapshots.Count - 1 || !period.Contains(snapshots[i + 1].TimeUtc))
                             wallet[index] = (wallet[index] ?? 0) + snapshot.Gil - session!.StartGil;
                     }
                     else if (i > 0 && snapshot.TimeUtc > fromUtc)
@@ -1214,19 +1216,19 @@ public sealed class Ledger
 
             var result = new List<(DateTime, long, long, long?)>(days);
             for (var i = 0; i < days; i++)
-                result.Add((today.AddDays(i - days + 1), income[i], expenses[i], wallet[i]));
+                result.Add((first.AddDays(i), income[i], expenses[i], wallet[i]));
             return result;
         }
     }
 
-    public List<ItemStat> GetItemStats(string? ch, DateTime fromUtc, bool? highQuality = null)
+    public List<ItemStat> GetItemStats(string? ch, LedgerPeriod period, bool? highQuality = null)
     {
         lock (sync)
         {
             var map = new Dictionary<string, ItemStat>();
             foreach (var e in EffectiveEntries().OrderBy(e => e.TimeUtc))
             {
-                if (e.TimeUtc < fromUtc || !Match(ch, e.Character)) continue;
+                if (!period.Contains(e.TimeUtc) || !Match(ch, e.Character)) continue;
                 if (highQuality.HasValue && (e.IsHq != highQuality.Value || (e.ItemId == 0 && !e.IsHq))) continue;
                 if (e.IsExpenseEntry || SpecialItems.IsRetainerLump(e.ItemName) ||
                     e.ItemName == SpecialItems.MarketPurchaseBatch) continue;
@@ -1252,7 +1254,7 @@ public sealed class Ledger
     }
 
     /// <summary>Vermögen (Gil + Retainer-Gil) über die Zeit. Bei "Alle" werden die Charaktere aufsummiert.</summary>
-    public List<(DateTime T, double V)> GetWealthSeries(string? ch, DateTime fromUtc)
+    public List<(DateTime T, double V)> GetWealthSeries(string? ch, LedgerPeriod period)
     {
         lock (sync)
         {
@@ -1269,7 +1271,7 @@ public sealed class Ledger
             foreach (var e in events)
             {
                 last[e.C] = e.W;
-                if (e.T >= fromUtc) res.Add((e.T, last.Values.Sum()));
+                if (period.Contains(e.T)) res.Add((e.T, last.Values.Sum()));
             }
             return res;
         }
@@ -1291,25 +1293,27 @@ public sealed class Ledger
         }
     }
 
-    public long? GetWalletChange(string? character, DateTime fromUtc)
+    public long? GetWalletChange(string? character, LedgerPeriod period)
     {
         lock (sync)
         {
             long? change = null;
             foreach (var (key, snapshots) in Data.Snapshots)
             {
-                if (Match(character, key) && GetWalletObservation(key, snapshots, fromUtc) is { } wallet)
+                if (Match(character, key) && GetWalletObservation(key, snapshots, period) is { } wallet)
                     change = (change ?? 0) + wallet.Change;
             }
             return change;
         }
     }
 
-    private WalletObservation? GetWalletObservation(string character, List<GilSnapshot> snapshots, DateTime fromUtc)
+    private WalletObservation? GetWalletObservation(string character, List<GilSnapshot> snapshots, LedgerPeriod period)
     {
         if (snapshots.Count == 0) return null;
 
-        var latest = snapshots[^1];
+        var fromUtc = period.FromUtc;
+        var latest = period.UntilUtc.HasValue ? snapshots.FindLast(s => period.Contains(s.TimeUtc)) : snapshots[^1];
+        if (latest == null) return null;
         if (fromUtc == Clock.TodayStartUtc && Data.Sessions.TryGetValue(character, out var session) && session.Day == Clock.TodayKey)
             return new WalletObservation(session.StartGil, fromUtc, latest, FromDailyBaseline: true);
 
@@ -1317,37 +1321,39 @@ public sealed class Ledger
 
         // If history begins within the range, measure only from the first known balance.
         var opening = snapshots.FindLast(s => s.TimeUtc <= fromUtc) ?? snapshots[0];
+        if (period.UntilUtc.HasValue && (opening == latest || latest.TimeUtc < fromUtc)) return null;
         return new WalletObservation(opening.Gil, opening.TimeUtc, latest, FromDailyBaseline: false);
     }
 
-    internal List<CharacterReconciliation> GetReconciliation(string? character, DateTime fromUtc)
+    internal List<CharacterReconciliation> GetReconciliation(string? character, LedgerPeriod period)
     {
         lock (sync)
         {
+            var fromUtc = period.FromUtc;
             var rows = new List<CharacterReconciliation>();
             foreach (var key in Characters().Where(key => Match(character, key)))
             {
                 var wallet = Data.Snapshots.TryGetValue(key, out var snapshots)
-                    ? GetWalletObservation(key, snapshots, fromUtc)
+                    ? GetWalletObservation(key, snapshots, period)
                     : null;
                 var partialCoverage = wallet != null && (fromUtc != DateTime.MinValue
                     ? wallet.OpeningUtc > fromUtc || wallet.Latest.TimeUtc < fromUtc
-                    : EffectiveEntries().Any(e => CountsInOverview(e, key, fromUtc) && e.TimeUtc < wallet.OpeningUtc));
-                rows.Add(new CharacterReconciliation(key, GetTotals(key, fromUtc), wallet, partialCoverage));
+                    : EffectiveEntries().Any(e => CountsInOverview(e, key, period) && e.TimeUtc < wallet.OpeningUtc));
+                rows.Add(new CharacterReconciliation(key, GetTotals(key, period), wallet, partialCoverage));
             }
             return rows;
         }
     }
 
-    internal bool TryAddReconciliationAdjustment(string character, DateTime day, DateTime fromUtc,
+    internal bool TryAddReconciliationAdjustment(string character, DateTime day, LedgerPeriod period,
         long expectedDifference, long amount, string note)
     {
         if (amount <= 0 || expectedDifference == 0) return false;
         lock (sync)
         {
             if (!Data.Snapshots.TryGetValue(character, out var snapshots)) return false;
-            var observation = snapshots.FindLast(s => s.TimeUtc >= fromUtc && Clock.LocalDay(s.TimeUtc) == day);
-            var activity = GetDaily(character, fromUtc).Find(d => d.Day == day);
+            var observation = snapshots.FindLast(s => period.Contains(s.TimeUtc) && Clock.LocalDay(s.TimeUtc) == day);
+            var activity = GetDaily(character, period).Find(d => d.Day == day);
             if (observation == null || activity.WalletChange - (activity.Income - activity.Expenses) != expectedDifference)
                 return false;
 

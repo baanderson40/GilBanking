@@ -243,6 +243,18 @@ public static class SpecialItems
     public static string RetainerNameOf(string itemName) => itemName.Substring(RetainerPrefix.Length);
 }
 
+/// <summary>A UTC interval with an inclusive start and an optional exclusive end.</summary>
+public readonly record struct LedgerPeriod(DateTime FromUtc, DateTime? UntilUtc = null)
+{
+    public bool Contains(DateTime utc) => utc >= FromUtc && (UntilUtc is not { } end || utc < end);
+
+    public static LedgerPeriod LocalDates(DateTime first, DateTime last)
+        => new(DateTime.SpecifyKind(first.Date, DateTimeKind.Local).ToUniversalTime(),
+            DateTime.SpecifyKind(last.Date.AddDays(1), DateTimeKind.Local).ToUniversalTime());
+
+    public static implicit operator LedgerPeriod(DateTime fromUtc) => new(fromUtc);
+}
+
 /// <summary>
 /// Einheitliche Zeitbasis: "Heute" ist der lokale Kalendertag des Spielers. Gespeichert wird weiterhin UTC;
 /// nur Tagesgrenzen und Tagesschlüssel werden lokal berechnet.
