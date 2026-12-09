@@ -1279,15 +1279,15 @@ public sealed class Ledger
     {
         lock (sync)
         {
-            long g = 0, r = 0;
+            long gil = 0;
             foreach (var kv in Data.Snapshots)
             {
                 if (!Match(ch, kv.Key) || kv.Value.Count == 0) continue;
-                var s = kv.Value[^1];
-                g += s.Gil;
-                r += s.RetainerGil;
+                gil += kv.Value[^1].Gil;
             }
-            return (g, r);
+            // Retainer observations can update before the next wallet snapshot.
+            var retainerGil = Data.Retainers.Where(kv => Match(ch, kv.Key)).Sum(kv => kv.Value.Values.Sum());
+            return (gil, retainerGil);
         }
     }
 
