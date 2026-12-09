@@ -56,8 +56,19 @@ public sealed class LedgerEntry
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool PossibleDuplicatePayout { get; set; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DirectRetainerSale? DirectSale { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RetainerBalanceEvidence? BalanceEvidence { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AwaitingDirectSale { get; set; }
+
     [JsonIgnore]
     public long CountedGil => PossibleDuplicatePayout ? 0 : TotalGil;
+
+    internal LedgerEntry Copy() => (LedgerEntry)MemberwiseClone();
 
     internal LedgerEntry WithPayoutStatus(RetainerPayoutStatus status, RetainerMatchingDetails? details)
     {
@@ -127,6 +138,11 @@ public sealed class LedgerEntry
 public sealed record EntryCorrection(DateTime? TimeUtc, string? Character, EntryKind? Kind, string? Source,
     string? ItemName, uint? ItemId, bool? IsHq, int? Quantity, long? TotalGil, string? Note);
 
+public sealed record DirectRetainerSale(ulong RetainerId, DateTime At, DateTime? SettledUtc = null, bool Wallet = false);
+
+public sealed record RetainerBalanceEvidence(ulong RetainerId, DateTime BeforeUtc, long BeforeGil, long AfterGil,
+    long DirectGil = 0, long CandidateDirectGil = 0);
+
 internal sealed record EntryFields(DateTime TimeUtc, string Character, EntryKind Kind, string Source,
     string ItemName, uint ItemId, bool IsHq, int Quantity, long TotalGil, string Note)
 {
@@ -162,7 +178,7 @@ public sealed class LedgerData
     public List<LedgerEntry> UnresolvedPurchaseEvidence { get; set; } = new();
 }
 
-public enum RetainerPayoutStatus { Unknown, NoBaseline, WaitingForListings, NoMatch, Ambiguous }
+public enum RetainerPayoutStatus { Unknown, NoBaseline, WaitingForListings, NoMatch, Ambiguous, DirectSaleOverlap }
 
 public sealed record PendingRetainerListings(RetainerMarketSnapshot Before, DateTime UntilUtc,
     IReadOnlyList<RetainerListingExclusion>? Exclusions = null);
@@ -262,7 +278,10 @@ public readonly record struct LedgerPeriod(DateTime FromUtc, DateTime? UntilUtc 
 public static class Clock
 {
     /// <summary>Tagesschlüssel (lokaler Kalendertag) für DaySession.Day, immer "yyyy-MM-dd" mit Ziffern 0-9.</summary>
-    public static string TodayKey => DateTime.Now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+    public static string TodayKey => DayKey(DateTime.Today);
+
+    internal static string DayKey(DateTime localDay) =>
+        localDay.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>Beginn des lokalen Tages als UTC-Zeitpunkt (für Filter auf TimeUtc).</summary>
     public static DateTime TodayStartUtc => DateTime.Now.Date.ToUniversalTime();

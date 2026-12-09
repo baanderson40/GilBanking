@@ -38,6 +38,8 @@ public sealed class MainWindow : Window
     private EntryEditor? entryEditor;
     private List<(LedgerEntry Debit, LedgerEntry Log)> marketRepairPreview = new();
     private bool marketRepairStale;
+    private List<(LedgerEntry Payout, LedgerEntry Sale)> directRetainerRepairPreview = new();
+    private bool directRetainerRepairStale;
     private string? retainerWorld;
     private (string Character, string Retainer)? retainerFilter;
 
@@ -68,6 +70,7 @@ public sealed class MainWindow : Window
     private readonly Cache<RetainerView> retainerCache = new();
     private readonly Cache<List<LedgerEntry>> expenseCache = new();
     private readonly Cache<List<LedgerEntry>> retainerSalesCache = new();
+    private readonly Cache<List<LedgerEntry>> directRetainerEvidenceCache = new();
     private readonly Cache<List<(RetainerMarketSnapshot Scan, RetainerMarketListing Listing, string Name)>> marketListingCache = new();
     private string marketSearch = "";
     private string? marketWorld;
@@ -510,6 +513,12 @@ public sealed class MainWindow : Window
                 new("retmarket.saleCount", Ui.Gil(rows.Count - unitemized.Count), Ui.Text),
                 new("retmarket.soldUnits", Ui.Gil(rows.Where(e => !SpecialItems.IsRetainerLump(e.ItemName)).Sum(e => (long)e.Quantity)), Ui.Text),
                 new("retmarket.unitemized", Ui.Gil(unitemized.Sum(e => e.TotalGil)), Ui.Gold));
+            var matched = DirectRetainerEvidence().Where(e => e.DirectSale != null &&
+                period.Contains(e.TimeUtc) && MatchesRetainer(e.Character, e.Retainer, marketWorld, marketRetainer) &&
+                (character == null || e.Character == character)).Take(8).ToList();
+            if (matched.Count > 0 && ImGui.CollapsingHeader(L.T("payout.recentDirectMatches")))
+                foreach (var entry in matched)
+                    TextDimWrapped($"{L.ItemName(entry.ItemName)} · {Ui.Gil(entry.TotalGil)} gil\n{RetainerBalanceDetails(entry)}");
             DrawRetainerHistory(rows, retainers);
             ImGui.EndTabItem();
         }
@@ -605,17 +614,26 @@ public sealed class MainWindow : Window
 
     private static string? PayoutTooltip(LedgerEntry entry)
     {
-        if (entry.Source != EntrySources.Retainer || !SpecialItems.IsRetainerLump(entry.ItemName)) return null;
-        if (entry.PossibleDuplicatePayout) return $"{PayoutReason(entry)}\n{L.F("payout.excluded", Ui.Gil(entry.TotalGil))}";
-        return $"{PayoutReason(entry)}\n{L.T("payout.rightClick")}";
+        var balance = RetainerBalanceDetails(entry);
+        if (entry.Source != EntrySources.Retainer || !SpecialItems.IsRetainerLump(entry.ItemName))
+            return entry.PossibleDuplicatePayout ? L.F("payout.excluded", Ui.Gil(entry.TotalGil)) : balance;
+        var action = entry.PossibleDuplicatePayout ? L.F("payout.excluded", Ui.Gil(entry.TotalGil)) : L.T("payout.rightClick");
+        return balance == null ? $"{PayoutReason(entry)}\n{action}" : $"{PayoutReason(entry)}\n{action}\n{balance}";
     }
 
-    private static string PayoutReason(LedgerEntry entry) => L.T(entry.PayoutStatus switch
+    private static string? RetainerBalanceDetails(LedgerEntry entry) => entry.BalanceEvidence is { } balance
+        ? L.F("payout.balanceEvidence", entry.Retainer, Ui.Gil(balance.BeforeGil), Ui.Timestamp(balance.BeforeUtc),
+            Ui.Gil(balance.AfterGil), Ui.Timestamp(entry.DirectSale?.SettledUtc ?? entry.TimeUtc),
+            Ui.Gil(balance.CandidateDirectGil), Ui.Gil(balance.DirectGil))
+        : null;
+
+    private static string PayoutReason(LedgerEntry entry) => L.T(entry.AwaitingDirectSale ? "payout.directPending" : entry.PayoutStatus switch
     {
         RetainerPayoutStatus.NoBaseline => "payout.noBaseline",
         RetainerPayoutStatus.WaitingForListings => "payout.waiting",
         RetainerPayoutStatus.NoMatch => "payout.noMatch",
         RetainerPayoutStatus.Ambiguous => "payout.ambiguous",
+        RetainerPayoutStatus.DirectSaleOverlap => "payout.directOverlap",
         _ => "payout.unknown",
     });
 
@@ -634,7 +652,7 @@ public sealed class MainWindow : Window
             var style = ImGui.GetStyle();
             var width = ImGui.CalcTextSize(label).X + 2 * (style.WindowPadding.X + style.FramePadding.X);
             var height = ImGui.GetFrameHeight();
-            if (entry.MatchingDetails != null)
+            if (entry.MatchingDetails != null || entry.BalanceEvidence != null)
             {
                 width = Math.Max(width, ImGui.CalcTextSize(copyLabel).X + 2 * (style.WindowPadding.X + style.FramePadding.X));
                 height += ImGui.GetTextLineHeightWithSpacing();
@@ -653,16 +671,20 @@ public sealed class MainWindow : Window
                 openPayoutEditor = true;
             }
             ImGui.EndDisabled();
-            if (entry.MatchingDetails is { } details && ImGui.Selectable(copyLabel))
+            if (entry.PossibleDuplicatePayout && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(PayoutReason(entry));
+            if ((entry.MatchingDetails != null || entry.BalanceEvidence != null) && ImGui.Selectable(copyLabel))
             {
                 string Listing(RetainerMarketListing l) =>
                     $"slot={l.Slot} item={l.ItemId} ({Items.NameOf(l.ItemId)}) hq={l.IsHq} qty={l.Quantity} unit={l.UnitPrice}";
-                ImGui.SetClipboardText(
-                    $"{entry.Retainer} ({entry.Character}) payout={entry.TotalGil} at={entry.TimeUtc:O}\n" +
-                    $"{PayoutReason(entry)}\nBefore={details.BeforeUtc:O} After={details.AfterUtc:O} Compared gil={details.ComparedGil}\n" +
-                    $"Candidates ({details.Candidates.Count}):\n{string.Join("\n", details.Candidates.Select(Listing))}\n" +
-                    $"Excluded ({details.Exclusions.Count}):\n" +
-                    string.Join("\n", details.Exclusions.Select(e => $"{Listing(e.Listing)} — {e.Reason}")));
+                var report = $"{entry.Retainer} ({entry.Character}) payout={entry.TotalGil} at={entry.TimeUtc:O}\n" +
+                    $"{PayoutReason(entry)}\n{RetainerBalanceDetails(entry)}";
+                if (entry.MatchingDetails is { } details)
+                    report += $"\nBefore={details.BeforeUtc:O} After={details.AfterUtc:O} Compared gil={details.ComparedGil}\n" +
+                        $"Candidates ({details.Candidates.Count}):\n{string.Join("\n", details.Candidates.Select(Listing))}\n" +
+                        $"Excluded ({details.Exclusions.Count}):\n" +
+                        string.Join("\n", details.Exclusions.Select(e => $"{Listing(e.Listing)} — {e.Reason}"));
+                ImGui.SetClipboardText(report);
             }
             ImGui.EndPopup();
         }
@@ -2651,6 +2673,11 @@ public sealed class MainWindow : Window
         ImGui.EndDisabled();
 
         DrawMarketRepair();
+        DrawDirectRetainerRepair();
+        var overlaps = DirectRetainerEvidence().Take(50).ToList();
+        if (overlaps.Count > 0 && ImGui.Button(L.T("payout.copyDirectEvidence")))
+            ImGui.SetClipboardText(string.Join("\n", overlaps.Select(e =>
+                $"{e.TimeUtc:O} {e.Character} {e.Source} {e.ItemName} {e.TotalGil} gil\n{RetainerBalanceDetails(e)}")));
         if (config.DebugChat)
         {
             foreach (var line in chat.Recent())
@@ -2662,6 +2689,12 @@ public sealed class MainWindow : Window
                 ImGui.TextColored(Ui.Dim, line);
         }
     }
+
+    private List<LedgerEntry> DirectRetainerEvidence()
+        => directRetainerEvidenceCache.Get(ledger.Revision.ToString(), () => ledger.EntriesSnapshot()
+            .Where(e => e.PayoutStatus == RetainerPayoutStatus.DirectSaleOverlap ||
+                e.DirectSale is { SettledUtc: not null, Wallet: false })
+            .OrderByDescending(e => e.TimeUtc).ToList());
 
     private void DrawMarketRepair()
     {
@@ -2694,6 +2727,45 @@ public sealed class MainWindow : Window
             {
                 marketRepairStale = !ledger.TryRepairMarketPurchases(marketRepairPreview);
                 if (!marketRepairStale) ImGui.CloseCurrentPopup();
+            }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+        }
+        if (ImGui.Button(L.T("payout.cancel"))) ImGui.CloseCurrentPopup();
+        ImGui.EndPopup();
+    }
+
+    private void DrawDirectRetainerRepair()
+    {
+        var title = L.T("directRepair.preview") + "###direct_retainer_repair";
+        if (ImGui.Button(L.T("directRepair.preview")))
+        {
+            directRetainerRepairPreview = ledger.PreviewDirectRetainerRepair();
+            directRetainerRepairStale = false;
+            ImGui.OpenPopup(title);
+        }
+        if (!ImGui.BeginPopupModal(title, ImGuiWindowFlags.AlwaysAutoResize)) return;
+        if (directRetainerRepairPreview.Count == 0)
+            TextDimWrapped(L.T("directRepair.none"));
+        else
+        {
+            TextDimWrapped(L.F("directRepair.summary", directRetainerRepairPreview.Count,
+                Ui.Gil(directRetainerRepairPreview.Sum(pair => pair.Payout.TotalGil))));
+            var scale = ImGuiHelpers.GlobalScale;
+            if (ImGui.BeginChild("##direct_repair_matches", new Vector2(550 * scale,
+                    Math.Min(directRetainerRepairPreview.Count, 8) * ImGui.GetTextLineHeightWithSpacing() + 12 * scale), true))
+            {
+                foreach (var (payout, sale) in directRetainerRepairPreview)
+                    ImGui.TextUnformatted($"{Ui.Timestamp(sale.TimeUtc)} · {sale.Character} · {payout.Retainer} · " +
+                        $"{L.ItemName(sale.ItemName)} · {Ui.Gil(sale.TotalGil)} gil");
+            }
+            ImGui.EndChild();
+            if (directRetainerRepairStale) TextDimWrapped(L.T("marketRepair.stale"));
+            ImGui.BeginDisabled(directRetainerRepairStale);
+            if (ImGui.Button(L.T("marketRepair.apply")))
+            {
+                directRetainerRepairStale = !ledger.TryRepairDirectRetainerPayouts(directRetainerRepairPreview);
+                if (!directRetainerRepairStale) ImGui.CloseCurrentPopup();
             }
             ImGui.EndDisabled();
             ImGui.SameLine();

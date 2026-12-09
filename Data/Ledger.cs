@@ -330,6 +330,8 @@ public sealed class Ledger
 
     private static readonly TimeSpan RetainerMatchWindow = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan LateRetainerNoticeWindow = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan DirectSaleLogLag = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan DirectSaleSettleWindow = TimeSpan.FromSeconds(4);
     private DateTime? retainerReconcileAfter = DateTime.UtcNow;
 
     public void AddEntry(LedgerEntry e)
@@ -402,16 +404,23 @@ public sealed class Ledger
                     var from = direct ?? (chat != null && !string.IsNullOrEmpty(chat.ItemName) ? chat
                              : string.IsNullOrEmpty(o.ItemName) && !string.IsNullOrEmpty(e.ItemName) ? e
                              : null);
+                    var merged = o.Copy();
                     if (from != null && !ReferenceEquals(from, o))
                     {
-                        o.ItemId = from.ItemId;
-                        o.ItemName = from.ItemName;
-                        o.IsHq = from.IsHq;
-                        o.Quantity = Math.Max(1, from.Quantity);
+                        merged.ItemId = from.ItemId;
+                        merged.ItemName = from.ItemName;
+                        merged.IsHq = from.IsHq;
+                        merged.Quantity = Math.Max(1, from.Quantity);
                     }
 
-                    if (o.Source == EntrySources.Chat) o.Source = e.Source;
-                    o.Paired = true;
+                    if (o.Source == EntrySources.Chat) merged.Source = e.Source;
+                    if (direct?.DirectSale is { } directEvidence)
+                    {
+                        merged.DirectSale = directEvidence;
+                        merged.Retainer = direct.Retainer;
+                    }
+                    merged.Paired = true;
+                    Data.Entries[i] = merged;
                     MarkDirty();
                     return;
                 }
@@ -421,7 +430,7 @@ public sealed class Ledger
             {
                 e.PayoutStatus = Data.RetainerMarkets.Values.Any(s => s.Character == e.Character && s.Retainer == e.Retainer)
                     ? RetainerPayoutStatus.WaitingForListings : RetainerPayoutStatus.NoBaseline;
-                e.PossibleDuplicatePayout = Data.Entries.Any(n => IsPayoutNotice(e, n));
+                e.PossibleDuplicatePayout |= Data.Entries.Any(n => IsPayoutNotice(e, n));
             }
             Data.Entries.Add(e);
             if (e.Source == EntrySources.Retainer && e.ReportedSaleGil > 0)
@@ -445,8 +454,21 @@ public sealed class Ledger
             if (retainerReconcileAfter is not { } due || now < due) return;
             retainerReconcileAfter = null;
 
+            foreach (var payout in Data.Entries.Where(e => e.AwaitingDirectSale ||
+                         (e.PayoutStatus == RetainerPayoutStatus.DirectSaleOverlap && e.Correction == null))
+                         .OrderBy(e => e.TimeUtc).ToList())
+            {
+                var dueAt = payout.TimeUtc + DirectSaleSettleWindow;
+                if (now < dueAt)
+                {
+                    retainerReconcileAfter = retainerReconcileAfter is not { } scheduled || dueAt < scheduled ? dueAt : scheduled;
+                    continue;
+                }
+                SettleDirectRetainerPayout(payout);
+            }
             RetrySavedListingMatches();
             var payouts = Data.Entries.Where(e => e.Source == EntrySources.Retainer && SpecialItems.IsRetainerLump(e.ItemName) &&
+                !e.AwaitingDirectSale && e.PayoutStatus != RetainerPayoutStatus.DirectSaleOverlap &&
                 (e.PossibleDuplicatePayout || e.TimeUtc >= now - RetainerMatchWindow)).ToList();
             var notices = Data.Entries.Where(e => e.Source == EntrySources.Retainer && e.ReportedSaleGil > 0 && e.Retainer.Length == 0)
                 .OrderBy(e => e.TimeUtc).ToList();
@@ -575,6 +597,8 @@ public sealed class Ledger
                         else
                         {
                             SetPayoutStatus(payouts, status, details);
+                            if (status == RetainerPayoutStatus.DirectSaleOverlap)
+                                retainerReconcileAfter ??= next.TimeUtc;
                             Data.PendingRetainerListings[next.RetainerId] = new PendingRetainerListings(
                                 before, preserve ? pending!.UntilUtc : next.TimeUtc + RetainerMatchWindow,
                                 preserve ? pending!.Exclusions : null);
@@ -585,8 +609,9 @@ public sealed class Ledger
                         // Gil can refresh before listings. Keep the earlier reconciliation boundary.
                         Data.PendingRetainerListings[next.RetainerId] = new PendingRetainerListings(previous,
                             payouts.Max(e => e.TimeUtc) + RetainerMatchWindow);
-                        SetPayoutStatus(payouts, RetainerPayoutStatus.NoMatch,
-                            new RetainerMatchingDetails(previous.TimeUtc, next.TimeUtc, payouts.Sum(e => e.TotalGil), [], []));
+                        SetPayoutStatus(payouts.Where(e => !e.AwaitingDirectSale &&
+                                e.PayoutStatus != RetainerPayoutStatus.DirectSaleOverlap).ToList(), RetainerPayoutStatus.NoMatch,
+                             new RetainerMatchingDetails(previous.TimeUtc, next.TimeUtc, payouts.Sum(e => e.TotalGil), [], []));
                     }
                     else Data.PendingRetainerListings.Remove(next.RetainerId);
                 }
@@ -631,6 +656,12 @@ public sealed class Ledger
                     beforeUtc = savedMarket.TimeUtc;
 
                 if (before is long known && snapshot.Gil > known)
+                {
+                    var evidence = new RetainerBalanceEvidence(snapshot.RetainerId,
+                        previous?.ObservedUtc is { } observedUtc && observedUtc != default ? observedUtc : beforeUtc ?? snapshot.TimeUtc,
+                        known, snapshot.Gil);
+                    var awaitDirectSale = !fromBellList || previous is { FromBellList: false } ||
+                        DirectSaleCandidates(snapshot.Character, evidence, snapshot.TimeUtc).Any();
                     AddEntry(new LedgerEntry
                     {
                         TimeUtc = snapshot.TimeUtc,
@@ -641,7 +672,11 @@ public sealed class Ledger
                         ItemName = SpecialItems.Retainer(snapshot.Retainer),
                         TotalGil = snapshot.Gil - known,
                         RetainerBalanceBeforeUtc = beforeUtc ?? snapshot.TimeUtc - RetainerMatchWindow,
+                        BalanceEvidence = evidence,
+                        AwaitingDirectSale = awaitDirectSale,
+                        PossibleDuplicatePayout = awaitDirectSale,
                     });
+                }
             }
 
             var unchangedSince = previous?.Gil == snapshot.Gil && previous.UnchangedSinceUtc != default
@@ -653,6 +688,139 @@ public sealed class Ledger
             retainers[snapshot.Retainer] = snapshot.Gil;
             MarkDirty();
             return true;
+        }
+    }
+
+    private IEnumerable<LedgerEntry> DirectSaleCandidates(string character, RetainerBalanceEvidence balance, DateTime at)
+        => Data.Entries.Where(e => e.Source == EntrySources.SoldToRetainer && e.Character == character &&
+            e.DirectSale is { SettledUtc: null } sale && sale.RetainerId == balance.RetainerId &&
+            sale.At >= balance.BeforeUtc && sale.At <= at + DirectSaleLogLag &&
+            (e.Correction == null || (e.Correction.TotalGil == null && e.Correction.Source == null &&
+                e.Correction.Kind == null && e.Correction.Character == null)));
+
+    internal bool TrySettleDirectSaleWallet(string character, long gil, DateTime at)
+    {
+        lock (sync)
+        {
+            var nearby = Data.Entries.Where(e => e.Source == EntrySources.SoldToRetainer && e.Character == character &&
+                e.DirectSale is { SettledUtc: null } sale && (sale.At - at).Duration() <= TimeSpan.FromMilliseconds(750))
+                .OrderBy(e => e.DirectSale!.At).ToList();
+            List<LedgerEntry>? match = null;
+            for (var start = 0; start < nearby.Count; start++)
+            {
+                long total = 0;
+                for (var end = start; end < nearby.Count && total < gil; end++)
+                {
+                    total += nearby[end].TotalGil;
+                    if (total != gil) continue;
+                    if (match != null) return false;
+                    match = nearby.GetRange(start, end - start + 1);
+                }
+            }
+            if (match == null) return false;
+            foreach (var sale in match)
+            {
+                var settled = sale.Copy();
+                settled.DirectSale = sale.DirectSale! with { SettledUtc = at, Wallet = true };
+                Data.Entries[Data.Entries.IndexOf(sale)] = settled;
+            }
+            MarkDirty();
+            return true;
+        }
+    }
+
+    private void SettleDirectRetainerPayout(LedgerEntry payout)
+    {
+        if (payout.BalanceEvidence is not { } balance) return;
+        var candidates = DirectSaleCandidates(payout.Character, balance, payout.TimeUtc).ToList();
+        var onTime = candidates.Where(sale => sale.DirectSale!.At <= payout.TimeUtc).ToList();
+        if (onTime.Sum(sale => sale.TotalGil) == payout.TotalGil) candidates = onTime;
+        var resolved = payout.Copy();
+        resolved.AwaitingDirectSale = false;
+        var directGil = candidates.Sum(sale => sale.TotalGil);
+        var remainder = payout.TotalGil - directGil;
+        var details = payout.MatchingDetails;
+        var notices = Data.Entries.Any(notice => IsPayoutNotice(payout, notice));
+        var marketListings = details?.Candidates.ToList() ?? [];
+        var wholeMarketMatch = RetainerSaleMatch.Find(marketListings, payout.TotalGil, out var wholeAmbiguous).Count > 0;
+        var remainderMatches = remainder > 0 && details?.ComparedGil == payout.TotalGil &&
+            RetainerSaleMatch.Find(marketListings, remainder, out var remainderAmbiguous).Count > 0 && !remainderAmbiguous;
+
+        if (candidates.Count == 0)
+        {
+            resolved.PossibleDuplicatePayout = notices;
+            if (resolved.PayoutStatus == RetainerPayoutStatus.DirectSaleOverlap)
+                resolved.PayoutStatus = RetainerPayoutStatus.Ambiguous;
+            ReplaceEntries([payout], [resolved]);
+            return;
+        }
+        if (payout.Correction != null || wholeMarketMatch || wholeAmbiguous ||
+            (remainder == 0 ? notices : !remainderMatches))
+        {
+            if (!payout.AwaitingDirectSale && payout.PayoutStatus == RetainerPayoutStatus.DirectSaleOverlap) return;
+            resolved.PayoutStatus = RetainerPayoutStatus.DirectSaleOverlap;
+            resolved.BalanceEvidence = balance with { CandidateDirectGil = directGil };
+            ReplaceEntries([payout], [resolved]);
+            return;
+        }
+
+        var usedBalance = balance with { DirectGil = directGil, CandidateDirectGil = directGil };
+        var replacements = candidates.Select(sale =>
+        {
+            var settled = sale.Copy();
+            settled.DirectSale = sale.DirectSale! with { SettledUtc = payout.TimeUtc };
+            settled.BalanceEvidence = usedBalance;
+            return settled;
+        }).ToList();
+        if (remainder > 0)
+        {
+            resolved.TotalGil = remainder;
+            resolved.BalanceEvidence = usedBalance;
+            resolved.PossibleDuplicatePayout = notices;
+            resolved.PayoutStatus = RetainerPayoutStatus.Ambiguous;
+            resolved.MatchingDetails = details! with { ComparedGil = remainder };
+            replacements.Add(resolved);
+        }
+        // All of these sale rows retain their IDs and corrections; only the overlapping payout is removed or reduced.
+        var settledIds = candidates.Select(sale => sale.Id).Append(payout.Id).ToHashSet();
+        Data.Entries.RemoveAll(entry => settledIds.Contains(entry.Id));
+        Data.Entries.AddRange(replacements);
+        MarkDirty();
+        if (remainder > 0)
+            ApplyListingSales(payout.Character, payout.Retainer, [resolved], resolved.MatchingDetails!);
+    }
+
+    internal List<(LedgerEntry Payout, LedgerEntry Sale)> PreviewDirectRetainerRepair()
+    {
+        lock (sync)
+        {
+            // Legacy direct sales have no retainer ID; only offer exact, unique pairs for review.
+            var sales = Data.Entries.Where(e => e.Source == EntrySources.SoldToRetainer && e.Kind == EntryKind.Sale &&
+                e.ItemId != 0 && e.Correction == null).ToList();
+            var matches = (from payout in Data.Entries
+                           where payout.Source == EntrySources.Retainer && payout.Kind == EntryKind.Sale &&
+                               payout.ManuallyItemized && payout.ItemId == 0 && payout.Correction == null &&
+                               !payout.PossibleDuplicatePayout && !string.IsNullOrWhiteSpace(payout.Retainer) &&
+                               payout.ItemName.Trim().ToLowerInvariant() is "unknown" or "unlnown"
+                           from sale in sales
+                           where sale.Character == payout.Character && sale.TotalGil == payout.TotalGil &&
+                               (sale.Retainer.Length == 0 || sale.Retainer == payout.Retainer) &&
+                               (sale.TimeUtc - payout.TimeUtc).Duration() <= TimeSpan.FromMilliseconds(500)
+                           select (Payout: payout, Sale: sale)).ToList();
+            var byPayout = matches.ToLookup(pair => pair.Payout.Id);
+            var bySale = matches.ToLookup(pair => pair.Sale.Id);
+            return matches.Where(pair => byPayout[pair.Payout.Id].Count() == 1 && bySale[pair.Sale.Id].Count() == 1)
+                .OrderBy(pair => pair.Payout.TimeUtc).ToList();
+        }
+    }
+
+    internal bool TryRepairDirectRetainerPayouts(IReadOnlyList<(LedgerEntry Payout, LedgerEntry Sale)> preview)
+    {
+        lock (sync)
+        {
+            if (preview.Count == 0 || !preview.SequenceEqual(PreviewDirectRetainerRepair())) return false;
+            return ReplaceEntries(preview.Select(pair => pair.Payout),
+                preview.Select(pair => pair.Payout.WithPossibleDuplicatePayout()));
         }
     }
 
@@ -714,14 +882,15 @@ public sealed class Ledger
         missing.RemoveAll(l => exclusions.Any(e => e.Listing == l));
         var total = payouts.Sum(e => e.TotalGil);
         details = new RetainerMatchingDetails(previous.TimeUtc, next.TimeUtc, total, missing.ToArray(), exclusions.ToArray());
-        return ApplyListingSales(next.Character, next.Retainer, payouts, details);
+        return payouts.Any(e => e.AwaitingDirectSale || e.PayoutStatus == RetainerPayoutStatus.DirectSaleOverlap)
+            ? RetainerPayoutStatus.DirectSaleOverlap : ApplyListingSales(next.Character, next.Retainer, payouts, details);
     }
 
     private void RetrySavedListingMatches()
     {
         // Persisted diagnostics contain the exact pre/post listing comparison, even after later scans.
         var groups = Data.Entries.Where(e => e.Source == EntrySources.Retainer && SpecialItems.IsRetainerLump(e.ItemName) &&
-            e.PayoutStatus == RetainerPayoutStatus.Ambiguous && e.MatchingDetails != null)
+            !e.AwaitingDirectSale && e.PayoutStatus == RetainerPayoutStatus.Ambiguous && e.MatchingDetails != null)
             .GroupBy(e => (e.Character, e.Retainer, e.MatchingDetails!.BeforeUtc, e.MatchingDetails.AfterUtc,
                 e.MatchingDetails.ComparedGil)).OrderBy(g => g.Key.AfterUtc).ToList();
         foreach (var group in groups)
@@ -780,6 +949,7 @@ public sealed class Ledger
                 Paired = notice?.Paired ?? false,
                 ListingGrossGil = notice == null ? gross : null,
                 RetainerBalanceBeforeUtc = payouts.Min(p => p.RetainerBalanceBeforeUtc),
+                BalanceEvidence = payouts.Count == 1 ? payouts[0].BalanceEvidence : null,
                 Character = character,
                 Source = EntrySources.Retainer,
                 Retainer = retainer,
@@ -871,13 +1041,13 @@ public sealed class Ledger
         }
     }
 
-    public void AddSnapshot(string character, long gil, long retainerGil)
+    public void AddSnapshot(string character, long gil, long retainerGil, DateTime? observedUtc = null)
     {
         lock (sync)
         {
             if (!Data.Snapshots.TryGetValue(character, out var list))
                 Data.Snapshots[character] = list = new List<GilSnapshot>();
-            list.Add(new GilSnapshot { TimeUtc = DateTime.UtcNow, Gil = gil, RetainerGil = retainerGil });
+            list.Add(new GilSnapshot { TimeUtc = observedUtc ?? DateTime.UtcNow, Gil = gil, RetainerGil = retainerGil });
             MarkDirty();
         }
     }
@@ -886,10 +1056,10 @@ public sealed class Ledger
     /// Gil-Stand zu Beginn des heutigen Tages. Beim ersten Aufruf des Tages wird der aktuelle Stand gemerkt,
     /// ein Relog startet also keine neue Sitzung.
     /// </summary>
-    public long DayStart(string character, long gilNow, long gilPrevious = -1)
+    public long DayStart(string character, long gilNow, long gilPrevious = -1, DateTime? observedUtc = null)
     {
         // Tag = lokaler Kalendertag (siehe Clock). Das Format der gespeicherten Schlüssel ("yyyy-MM-dd") ist unverändert.
-        var today = Clock.TodayKey;
+        var today = observedUtc is { } at ? Clock.DayKey(Clock.LocalDay(at)) : Clock.TodayKey;
         lock (sync)
         {
             if (Data.Sessions.TryGetValue(character, out var s))

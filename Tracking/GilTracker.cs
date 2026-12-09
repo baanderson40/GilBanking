@@ -73,9 +73,9 @@ public sealed unsafe class GilTracker : IDisposable
 
     private DateTime nextCheck = DateTime.MinValue;
     private DateTime lastSnapUtc = DateTime.MinValue;
-    private long lastGil = -1;
+    private long lastSnapshotGil = -1;
     private long lastRet = -1;
-    private int zeroStrikes;
+    private DateTime walletDay;
 
     // Schnelle Erkennung von Gil-Änderungen (alle ~250 ms, nur ein Zahlenvergleich).
     private DateTime nextFast = DateTime.MinValue;
@@ -270,6 +270,23 @@ public sealed unsafe class GilTracker : IDisposable
                 ReportedSaleGil = retainerMarket ? total : null,
                 RetainerSaleLogId = retainerMarket ? id : 0,
             };
+            if (source == EntrySources.SoldToRetainer && ItemOrderModule.Instance() is var order && order != null &&
+                order->ActiveRetainerId != 0)
+            {
+                var manager = RetainerManager.Instance();
+                if (manager != null)
+                {
+                    for (uint i = 0; i < manager->GetRetainerCount(); i++)
+                    {
+                        var retainer = manager->GetRetainerBySortedIndex(i);
+                        if (retainer == null || retainer->RetainerId != order->ActiveRetainerId ||
+                            string.IsNullOrWhiteSpace(retainer->NameString)) continue;
+                        entry.Retainer = retainer->NameString;
+                        entry.DirectSale = new DirectRetainerSale(retainer->RetainerId, now);
+                        break;
+                    }
+                }
+            }
             if (entry.Kind == EntryKind.Purchase || source == EntrySources.Npc)
             {
                 purchases.Observe(entry, fromLog: true);
@@ -277,7 +294,7 @@ public sealed unsafe class GilTracker : IDisposable
             }
 
             ledger.AddEntry(entry);
-            if (source == EntrySources.SoldToRetainer)
+            if (source == EntrySources.SoldToRetainer && entry.DirectSale == null)
                 directSaleCredits.Add((character, total, now));
         }
         catch (Exception ex)
@@ -430,7 +447,11 @@ public sealed unsafe class GilTracker : IDisposable
     internal string? CurrentKey()
     {
         var player = objectTable.LocalPlayer;
-        if (player == null) return null;
+        return player == null ? null : CharacterOf(player);
+    }
+
+    private static string CharacterOf(IPlayerCharacter player)
+    {
         var world = player.HomeWorld.ValueNullable?.Name.ToString() ?? "?";
         return $"{player.Name.TextValue}@{world}";
     }
@@ -443,71 +464,13 @@ public sealed unsafe class GilTracker : IDisposable
         {
             FastCheck(now);
             purchases.Flush(now);
+            ledger.SaveIfDue(false);
         }
         catch (Exception ex)
         {
             Plugin.Log.Error(ex, "Fehler bei der Erkennung von Gil-Änderungen.");
         }
 
-        if (now < nextCheck) return;
-        nextCheck = now.AddSeconds(Math.Max(5, config.SnapshotIntervalSeconds));
-
-        try
-        {
-            var key = CurrentKey();
-            if (key == null)
-            {
-                if (HasSession)
-                {
-                    HasSession = false;
-                    CharacterKey = null;
-                    lastGil = lastRet = -1;
-                    ledger.SaveIfDue(true);
-                }
-                return;
-            }
-
-            var im = InventoryManager.Instance();
-            if (im == null) return;
-            long gil = im->GetInventoryItemCount(GilItemId);
-
-            // Beim Laden/Zonen kann kurz 0 gelesen werden: ein einzelner Null-Wert wird ignoriert.
-            if (gil == 0 && lastGil > 0 && zeroStrikes < 1)
-            {
-                zeroStrikes++;
-                return;
-            }
-            zeroStrikes = 0;
-
-            // Beim Login kann kurz 0 gelesen werden: Der Tagesstartwert darf nie aus so einem Wert entstehen.
-            if (gil == 0 && !HasSession) return;
-
-            var ret = ledger.RetainerTotal(key);
-
-            if (!HasSession || key != CharacterKey)
-            {
-                CharacterKey = key;
-                HasSession = true;
-                lastGil = lastRet = -1;
-            }
-
-            // "Heute": der Startwert des Tages bleibt bei Relog erhalten und wird erst bei einem neuen Tag zurückgesetzt.
-            ledger.DayStart(key, gil, lastGil);
-
-            if (gil != lastGil || ret != lastRet || (now - lastSnapUtc).TotalMinutes >= 30)
-            {
-                ledger.AddSnapshot(key, gil, ret);
-                lastGil = gil;
-                lastRet = ret;
-                lastSnapUtc = now;
-            }
-
-            ledger.SaveIfDue(false);
-        }
-        catch (Exception ex)
-        {
-            Plugin.Log.Error(ex, "Fehler beim Gil-Tracking.");
-        }
     }
 
     // ---------- Gil-Änderungen (NPC-Händler, Reparatur) ----------
@@ -524,15 +487,22 @@ public sealed unsafe class GilTracker : IDisposable
 
         var player = objectTable.LocalPlayer;
         var loading = condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51];
+        var key = player == null ? null : CharacterOf(player);
+        var sessionEnded = key != null ? key != CharacterKey : !loading && pendingTeleport is not { Loading: true };
+        if (HasSession && sessionEnded)
+        {
+            EndWalletSession();
+            ledger.SaveIfDue(true);
+        }
         ResolveTeleportExpense(now, loading);
-        if (!ObserveTeleport(now, player, loading))
+        ProcessPendingOther(now);
+        if (!ObserveTeleport(now, player, loading) || loading || key == null)
         {
             previousMarketDebit = null;
             return;
         }
 
         PollAddons(now);
-        ProcessPendingOther(now);
 
         if (now >= nextRetainer)
         {
@@ -543,18 +513,64 @@ public sealed unsafe class GilTracker : IDisposable
         var im = InventoryManager.Instance();
         if (im == null) return;
         long gil = im->GetInventoryItemCount(GilItemId);
+        var delta = RecordWalletSample(key, gil, now);
+        if (delta != 0) OnGilChanged(key, delta, now);
+    }
 
+    private long RecordWalletSample(string key, long gil, DateTime now)
+    {
+        var newSession = CharacterKey != key;
+        if (newSession)
+        {
+            fastLast = -1;
+            fastZeroStrikes = 0;
+        }
         // Beim Laden kann kurz 0 gelesen werden: Null-Werte werden einige Male ignoriert.
+        if (gil == 0 && fastLast < 0) return 0;
         if (gil == 0 && fastLast > 0 && fastZeroStrikes < 4)
         {
             fastZeroStrikes++;
-            return;
+            return 0;
         }
         fastZeroStrikes = 0;
 
-        if (fastLast >= 0 && gil != fastLast)
-            OnGilChanged(gil - fastLast, now);
+        var firstReading = fastLast < 0;
+        var delta = firstReading ? 0 : gil - fastLast;
+        var localDay = Clock.LocalDay(now);
+        if (newSession || walletDay != localDay)
+        {
+            ledger.DayStart(key, gil, fastLast, now);
+            walletDay = localDay;
+        }
+        CharacterKey = key;
+        HasSession = true;
         fastLast = gil;
+
+        var scheduled = now >= nextCheck;
+        if (scheduled) nextCheck = now.AddSeconds(Math.Max(5, config.SnapshotIntervalSeconds));
+        if (newSession || firstReading || delta != 0 || scheduled)
+        {
+            var retainerGil = ledger.RetainerTotal(key);
+            if (newSession || gil != lastSnapshotGil || retainerGil != lastRet || (now - lastSnapUtc).TotalMinutes >= 30)
+            {
+                ledger.AddSnapshot(key, gil, retainerGil, now);
+                lastSnapshotGil = gil;
+                lastRet = retainerGil;
+                lastSnapUtc = now;
+            }
+        }
+        return delta;
+    }
+
+    private void EndWalletSession()
+    {
+        HasSession = false;
+        CharacterKey = null;
+        fastLast = -1;
+        fastZeroStrikes = 0;
+        pendingTeleport = null;
+        teleportCastCharged = false;
+        previousMarketDebit = null;
     }
 
     /// <summary>Tracks the cast and indicates when it is safe to compare the wallet across a zone change.</summary>
@@ -643,7 +659,7 @@ public sealed unsafe class GilTracker : IDisposable
         }
     }
 
-    private void OnGilChanged(long delta, DateTime now)
+    private void OnGilChanged(string key, long delta, DateTime now)
     {
         var marketDebit = previousMarketDebit;
         previousMarketDebit = null;
@@ -675,9 +691,6 @@ public sealed unsafe class GilTracker : IDisposable
         recentGil.Insert(0, $"{(delta > 0 ? "+" : "")}{delta:N0} | {(shown.Count > 0 ? string.Join(", ", shown) : "-")} | item {hovered}");
         if (recentGil.Count > 30) recentGil.RemoveAt(recentGil.Count - 1);
 
-        var key = CurrentKey();
-        if (key == null) return;
-
         var total = Math.Abs(delta);
 
         if (delta < 0 && open.Contains("Bank")) RememberOutflow(total);
@@ -689,6 +702,7 @@ public sealed unsafe class GilTracker : IDisposable
             {
                 ledger.AddEntry(new LedgerEntry
                 {
+                    TimeUtc = now,
                     Kind = EntryKind.Purchase,
                     ItemName = SpecialItems.Repair,
                     Quantity = 1,
@@ -821,6 +835,7 @@ public sealed unsafe class GilTracker : IDisposable
 
             ledger.AddEntry(new LedgerEntry
             {
+                TimeUtc = p.At,
                 Kind = p.Delta > 0 ? EntryKind.Sale : EntryKind.Purchase,
                 ItemName = SpecialItems.Other,
                 Quantity = 1,
@@ -848,8 +863,9 @@ public sealed unsafe class GilTracker : IDisposable
     }
 
     private bool ConsumeDirectSaleCredit(string character, long gil, DateTime at)
-    {
-        var candidates = directSaleCredits.Where(c => c.Character == character &&
+        {
+            if (ledger.TrySettleDirectSaleWallet(character, gil, at)) return true;
+            var candidates = directSaleCredits.Where(c => c.Character == character &&
             (at - c.At).Duration() <= TimeSpan.FromMilliseconds(750)).ToList();
         for (var start = 0; start < candidates.Count; start++)
         {
