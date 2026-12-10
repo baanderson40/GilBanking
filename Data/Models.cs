@@ -180,6 +180,8 @@ public sealed class LedgerData
 
 public enum RetainerPayoutStatus { Unknown, NoBaseline, WaitingForListings, NoMatch, Ambiguous, DirectSaleOverlap }
 
+internal enum DirectSaleWalletMatch { None, Matched, Ambiguous }
+
 public sealed record PendingRetainerListings(RetainerMarketSnapshot Before, DateTime UntilUtc,
     IReadOnlyList<RetainerListingExclusion>? Exclusions = null);
 

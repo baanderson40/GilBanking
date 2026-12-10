@@ -698,26 +698,40 @@ public sealed class Ledger
             (e.Correction == null || (e.Correction.TotalGil == null && e.Correction.Source == null &&
                 e.Correction.Kind == null && e.Correction.Character == null)));
 
-    internal bool TrySettleDirectSaleWallet(string character, long gil, DateTime at)
+    internal DirectSaleWalletMatch SettleDirectSaleWallet(string character, long gil, DateTime before, DateTime at,
+        ulong retainerId)
     {
         lock (sync)
         {
             var nearby = Data.Entries.Where(e => e.Source == EntrySources.SoldToRetainer && e.Character == character &&
-                e.DirectSale is { SettledUtc: null } sale && (sale.At - at).Duration() <= TimeSpan.FromMilliseconds(750))
+                e.Kind == EntryKind.Sale && e.TotalGil > 0 && e.DirectSale is { SettledUtc: null } sale &&
+                (retainerId == 0 || sale.RetainerId == retainerId) &&
+                (sale.At - at).Duration() <= TimeSpan.FromMilliseconds(750) &&
+                (e.Correction == null || (e.Correction.TotalGil == null && e.Correction.Source == null &&
+                    e.Correction.Kind == null && e.Correction.Character == null && e.Correction.TimeUtc == null)))
                 .OrderBy(e => e.DirectSale!.At).ToList();
-            List<LedgerEntry>? match = null;
-            for (var start = 0; start < nearby.Count; start++)
+
+            // Prefer the sales between the actual wallet reads over equally priced sales in neighboring samples.
+            var interval = nearby.Where(e => e.DirectSale!.At > before && e.DirectSale.At <= at).ToList();
+            List<LedgerEntry>? match = interval.Sum(e => e.TotalGil) == gil &&
+                interval.Select(e => e.DirectSale!.RetainerId).Distinct().Count() == 1 ? interval : null;
+            if (match == null)
             {
-                long total = 0;
-                for (var end = start; end < nearby.Count && total < gil; end++)
+                // The game log may arrive on either side of the wallet read.
+                for (var start = 0; start < nearby.Count; start++)
                 {
-                    total += nearby[end].TotalGil;
-                    if (total != gil) continue;
-                    if (match != null) return false;
-                    match = nearby.GetRange(start, end - start + 1);
+                    long total = 0;
+                    var id = nearby[start].DirectSale!.RetainerId;
+                    for (var end = start; end < nearby.Count && total < gil && nearby[end].DirectSale!.RetainerId == id; end++)
+                    {
+                        total += nearby[end].TotalGil;
+                        if (total != gil) continue;
+                        if (match != null) return DirectSaleWalletMatch.Ambiguous;
+                        match = nearby.GetRange(start, end - start + 1);
+                    }
                 }
             }
-            if (match == null) return false;
+            if (match == null) return DirectSaleWalletMatch.None;
             foreach (var sale in match)
             {
                 var settled = sale.Copy();
@@ -725,7 +739,7 @@ public sealed class Ledger
                 Data.Entries[Data.Entries.IndexOf(sale)] = settled;
             }
             MarkDirty();
-            return true;
+            return DirectSaleWalletMatch.Matched;
         }
     }
 

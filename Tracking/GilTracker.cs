@@ -55,7 +55,8 @@ public sealed unsafe class GilTracker : IDisposable
     private readonly Dictionary<Type, (System.Reflection.PropertyInfo? IsNull, System.Reflection.PropertyInfo? IsVisible)> addonProps = new();
 
     // Sonstige Gil-Änderungen warten kurz, ob eine Retainer-Bewegung dazu passt (Ein-/Auszahlung).
-    private readonly List<(long Delta, DateTime At, string Note, string Key, Guid? MarketDebit)> pendingOther = new();
+    private readonly List<(long Delta, DateTime At, string Note, string Key, Guid? MarketDebit,
+        DateTime Before, ulong RetainerId)> pendingOther = new();
     private readonly List<(string Character, long Signed, DateTime At)> retainerMoves = new();
     private readonly TradeGilEvidence tradeGil = new();
 
@@ -80,6 +81,7 @@ public sealed unsafe class GilTracker : IDisposable
     // Schnelle Erkennung von Gil-Änderungen (alle ~250 ms, nur ein Zahlenvergleich).
     private DateTime nextFast = DateTime.MinValue;
     private long fastLast = -1;
+    private DateTime lastWalletReadUtc;
     private int fastZeroStrikes;
     private Guid? previousMarketDebit;
     private readonly List<string> recentGil = new();
@@ -106,7 +108,6 @@ public sealed unsafe class GilTracker : IDisposable
     // Retainer: Gil-Stand wird jede Sekunde mit dem letzten bekannten Wert verglichen.
     private DateTime nextRetainer = DateTime.MinValue;
     private readonly List<(long Amount, DateTime At)> outflows = new();
-    private readonly List<(string Character, long Gil, DateTime At)> directSaleCredits = new();
     private readonly List<(string Character, ulong RetainerId, long Balance, DateTime At)> retainerWithdrawals = new();
 
     public string? CharacterKey { get; private set; }
@@ -226,11 +227,12 @@ public sealed unsafe class GilTracker : IDisposable
             }
             return;
         }
+        var selectedRetainer = id == 1688 ? SelectedRetainerId() : 0;
         var source = id switch
         {
             1687 or 1689 when config.TrackNpcShop => EntrySources.Npc,
             734 when config.TrackMarketBuys => EntrySources.Market,
-            1688 when config.TrackNpcShop && HasSelectedRetainer() => EntrySources.SoldToRetainer,
+            1688 when config.TrackNpcShop && selectedRetainer != 0 => EntrySources.SoldToRetainer,
             1688 when config.TrackNpcShop => EntrySources.Npc,
             745 or 748 when config.TrackRetainerSales => EntrySources.Retainer,
             _ => null,
@@ -270,19 +272,18 @@ public sealed unsafe class GilTracker : IDisposable
                 ReportedSaleGil = retainerMarket ? total : null,
                 RetainerSaleLogId = retainerMarket ? id : 0,
             };
-            if (source == EntrySources.SoldToRetainer && ItemOrderModule.Instance() is var order && order != null &&
-                order->ActiveRetainerId != 0)
+            if (source == EntrySources.SoldToRetainer)
             {
+                entry.DirectSale = new DirectRetainerSale(selectedRetainer, now);
                 var manager = RetainerManager.Instance();
                 if (manager != null)
                 {
                     for (uint i = 0; i < manager->GetRetainerCount(); i++)
                     {
                         var retainer = manager->GetRetainerBySortedIndex(i);
-                        if (retainer == null || retainer->RetainerId != order->ActiveRetainerId ||
+                        if (retainer == null || retainer->RetainerId != selectedRetainer ||
                             string.IsNullOrWhiteSpace(retainer->NameString)) continue;
                         entry.Retainer = retainer->NameString;
-                        entry.DirectSale = new DirectRetainerSale(retainer->RetainerId, now);
                         break;
                     }
                 }
@@ -294,8 +295,6 @@ public sealed unsafe class GilTracker : IDisposable
             }
 
             ledger.AddEntry(entry);
-            if (source == EntrySources.SoldToRetainer && entry.DirectSale == null)
-                directSaleCredits.Add((character, total, now));
         }
         catch (Exception ex)
         {
@@ -438,10 +437,12 @@ public sealed unsafe class GilTracker : IDisposable
         return string.IsNullOrWhiteSpace(name) ? null : name;
     }
 
-    private static bool HasSelectedRetainer()
+    private static bool HasSelectedRetainer() => SelectedRetainerId() != 0;
+
+    private static ulong SelectedRetainerId()
     {
         var order = ItemOrderModule.Instance();
-        return order != null && order->ActiveRetainerId != 0;
+        return order == null ? 0 : order->ActiveRetainerId;
     }
 
     internal string? CurrentKey()
@@ -513,8 +514,9 @@ public sealed unsafe class GilTracker : IDisposable
         var im = InventoryManager.Instance();
         if (im == null) return;
         long gil = im->GetInventoryItemCount(GilItemId);
+        var before = lastWalletReadUtc;
         var delta = RecordWalletSample(key, gil, now);
-        if (delta != 0) OnGilChanged(key, delta, now);
+        if (delta != 0) OnGilChanged(key, delta, before, now);
     }
 
     private long RecordWalletSample(string key, long gil, DateTime now)
@@ -545,6 +547,7 @@ public sealed unsafe class GilTracker : IDisposable
         CharacterKey = key;
         HasSession = true;
         fastLast = gil;
+        lastWalletReadUtc = now;
 
         var scheduled = now >= nextCheck;
         if (scheduled) nextCheck = now.AddSeconds(Math.Max(5, config.SnapshotIntervalSeconds));
@@ -659,7 +662,7 @@ public sealed unsafe class GilTracker : IDisposable
         }
     }
 
-    private void OnGilChanged(string key, long delta, DateTime now)
+    private void OnGilChanged(string key, long delta, DateTime before, DateTime now)
     {
         var marketDebit = previousMarketDebit;
         previousMarketDebit = null;
@@ -692,6 +695,7 @@ public sealed unsafe class GilTracker : IDisposable
         if (recentGil.Count > 30) recentGil.RemoveAt(recentGil.Count - 1);
 
         var total = Math.Abs(delta);
+        var retainerId = delta > 0 ? SelectedRetainerId() : 0;
 
         if (delta < 0 && open.Contains("Bank")) RememberOutflow(total);
 
@@ -717,11 +721,20 @@ public sealed unsafe class GilTracker : IDisposable
         // A currently open market board takes precedence over a shop that just closed.
         var marketVisible = visibleNow.Contains("ItemSearch") || visibleNow.Contains("ItemSearchResult");
         var shopVisible = visibleNow.Contains("Shop") || visibleNow.Contains("InclusionShop");
-        if (shopVisible || ((delta > 0 || !marketVisible) &&
-            (open.Contains("Shop") || open.Contains("InclusionShop"))))
+        if (retainerId == 0 && (shopVisible || ((delta > 0 || !marketVisible) &&
+            (open.Contains("Shop") || open.Contains("InclusionShop")))))
         {
             if (!config.TrackNpcShop) return;
-            if (delta > 0 && ConsumeDirectSaleCredit(key, total, now)) return;
+            if (delta > 0)
+            {
+                var match = ledger.SettleDirectSaleWallet(key, total, before, now, retainerId);
+                if (match == DirectSaleWalletMatch.Matched) return;
+                if (match == DirectSaleWalletMatch.Ambiguous)
+                {
+                    pendingOther.Add((delta, now, string.Join(", ", shown), key, marketDebit, before, retainerId));
+                    return;
+                }
+            }
 
             uint itemId = 0;
             var name = "";
@@ -801,8 +814,8 @@ public sealed unsafe class GilTracker : IDisposable
 
         // Alles andere (Quests, Post, Handel, Gegenstände …): kurz warten, ob eine Retainer-Bewegung dazu passt, dann als "Sonstiges" erfassen.
         var possibleReturn = delta > 0 ? marketDebit : null;
-        if (config.TrackOtherGil || possibleReturn.HasValue)
-            pendingOther.Add((delta, now, shown.Count > 0 ? string.Join(", ", shown) : "", key, possibleReturn));
+        if (config.TrackOtherGil || possibleReturn.HasValue || retainerId != 0)
+            pendingOther.Add((delta, now, string.Join(", ", shown), key, possibleReturn, before, retainerId));
     }
 
     private void ProcessPendingOther(DateTime now)
@@ -827,11 +840,15 @@ public sealed unsafe class GilTracker : IDisposable
             }
 
             if (withdrawal) continue;
-            if (p.Delta > 0 && ConsumeDirectSaleCredit(p.Key, p.Delta, p.At)) continue;
             var partner = tradeGil.TryMatch(p.Key, p.Delta, p.At, now);
             if (partner == null && p.MarketDebit is Guid debit && purchases.TryDiscardMarketReversal(debit, p.Key, p.Delta, p.At))
                 continue;
-            if (!config.TrackOtherGil) continue;
+            var match = p.Delta > 0 && partner == null
+                ? ledger.SettleDirectSaleWallet(p.Key, p.Delta, p.Before, p.At, p.RetainerId)
+                : DirectSaleWalletMatch.None;
+            if (match == DirectSaleWalletMatch.Matched) continue;
+            var ambiguous = match == DirectSaleWalletMatch.Ambiguous;
+            if (!config.TrackOtherGil && !ambiguous) continue;
 
             ledger.AddEntry(new LedgerEntry
             {
@@ -842,12 +859,12 @@ public sealed unsafe class GilTracker : IDisposable
                 TotalGil = Math.Abs(p.Delta),
                 Character = p.Key,
                 Source = EntrySources.Other,
+                PossibleDuplicatePayout = ambiguous,
                 Note = partner != null
                     ? L.F(p.Delta > 0 ? "trade.received" : "trade.sent", Ui.Gil(Math.Abs(p.Delta)), partner)
                     : NoteFor(p.At, p.Note),
             });
         }
-        directSaleCredits.RemoveAll(c => (now - c.At).TotalSeconds > 6);
     }
 
     private bool ConsumeRetainerWithdrawal(string character, long amount, DateTime at)
@@ -860,25 +877,6 @@ public sealed unsafe class GilTracker : IDisposable
         ledger.ApplyRetainerWithdrawal(withdrawal.Character, withdrawal.RetainerId, withdrawal.Balance, amount, withdrawal.At, at);
         CaptureRetainer($"TRANSFER withdrawal gil={amount}");
         return true;
-    }
-
-    private bool ConsumeDirectSaleCredit(string character, long gil, DateTime at)
-        {
-            if (ledger.TrySettleDirectSaleWallet(character, gil, at)) return true;
-            var candidates = directSaleCredits.Where(c => c.Character == character &&
-            (at - c.At).Duration() <= TimeSpan.FromMilliseconds(750)).ToList();
-        for (var start = 0; start < candidates.Count; start++)
-        {
-            long total = 0;
-            for (var end = start; end < candidates.Count && total < gil; end++)
-            {
-                total += candidates[end].Gil;
-                if (total != gil) continue;
-                for (var index = start; index <= end; index++) directSaleCredits.Remove(candidates[index]);
-                return true;
-            }
-        }
-        return false;
     }
 
     /// <summary>Beschriftung: die passende Systemmeldung (z. B. Pflichtinstanz-Belohnung), sonst die offenen Fenster.</summary>

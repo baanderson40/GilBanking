@@ -1745,9 +1745,9 @@ public sealed class MainWindow : Window
         {
             var filter = i + 1;
             var category = matching.Where(e => ExpenseCategory(e) == filter).ToList();
-            return FilterCard(key, category.Sum(e => e.TotalGil), i == 3 ? Ui.Good : Ui.Bad,
+            return FilterCard(key, category.Sum(e => e.CountedGil), i == 3 ? Ui.Good : Ui.Bad,
                 expenseType == filter, "filter.showType", () => expenseType = expenseType == filter ? 0 : filter,
-                L.F("exp.count", category.Count));
+                L.F("exp.count", category.Count(e => !e.PossibleDuplicatePayout)));
         }).ToArray());
         ImGui.TextWrapped(L.T("exp.hint"));
         ImGui.Spacing();
@@ -1783,7 +1783,9 @@ public sealed class MainWindow : Window
                     : L.Source(e.Source == EntrySources.Teleport ? EntrySources.Teleport : EntrySources.Repair);
                 ImGui.Text(label);
                 ImGui.TableNextColumn();
-                ImGui.TextColored(income ? Ui.Good : Ui.Bad, (income ? "+" : "-") + Ui.Gil(e.TotalGil));
+                var exclusion = e.PossibleDuplicatePayout ? L.F("payout.excluded", Ui.Gil(e.TotalGil)) : null;
+                DrawTableCell((income ? "+" : "-") + Ui.Gil(e.TotalGil),
+                    exclusion != null ? Ui.Dim : income ? Ui.Good : Ui.Bad, exclusion);
                 ImGui.TableNextColumn();
                 DrawTableCell(string.IsNullOrEmpty(e.Note) ? "–" : e.Note, Ui.Dim, e.Note);
                 ImGui.TableNextColumn();
