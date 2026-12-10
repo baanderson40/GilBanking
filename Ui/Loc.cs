@@ -74,12 +74,6 @@ internal static class L
         ["card.avg"] = A("Avg. per sale", "Ø pro Verkauf", "Moy. par vente"),
         ["card.recordedNet"] = A("Recorded net", "Erfasster Saldo", "Solde net enregistré"),
         ["chart.daily"] = A("Daily gil activity — {0}", "Tägliche Gil-Änderungen — {0}", "Activité quotidienne des gils — {0}"),
-        ["chart.negativeNet"] = A("Negative net", "Negativer Saldo", "Solde net négatif"),
-        ["chart.positiveNet"] = A("Positive net", "Positiver Saldo", "Solde net positif"),
-        ["chart.recordedNetHelp"] = A(
-            "Recorded net is tracked income minus expenses. Retainer transfers can change your wallet without affecting this net.",
-            "Der erfasste Saldo ist die Differenz aus erfassten Einnahmen und Ausgaben. Umbuchungen bei Retainern können den Bargeldbestand ändern, ohne diesen Saldo zu beeinflussen.",
-            "Le solde net enregistré correspond aux revenus suivis moins les dépenses. Les transferts avec les servants peuvent modifier le solde de votre personnage sans affecter ce solde net."),
         ["filter.currentBalance"] = A("Last known balance", "Letzter bekannter Stand", "Dernier solde connu"),
         ["filter.empty"] = A("No results match these filters.", "Keine Ergebnisse für diese Filter.", "Aucun résultat pour ces filtres."),
         ["table.fitAll"] = A("Size all columns to fit", "Alle Spalten an Inhalt anpassen", "Ajuster toutes les colonnes au contenu"),

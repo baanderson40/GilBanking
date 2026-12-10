@@ -197,12 +197,6 @@ internal static class Ui
     public static void DailyActivityChart(string id,
         IReadOnlyList<(DateTime Day, long Income, long Expenses, long? WalletChange)> days, float height)
     {
-        ImGui.TextColored(Bad, L.T("chart.negativeNet"));
-        ImGui.SameLine();
-        ImGui.TextColored(Good, L.T("chart.positiveNet"));
-        ImGui.SameLine();
-        ImGui.TextColored(Gold, L.T("card.walletChange"));
-
         var s = ImGuiHelpers.GlobalScale;
         var dl = ImGui.GetWindowDrawList();
         var p0 = ImGui.GetCursorScreenPos();

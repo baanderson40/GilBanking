@@ -1173,7 +1173,6 @@ public sealed class MainWindow : Window
 
         ImGui.Spacing();
         TextDimWrapped(L.F("chart.daily", period));
-        TextDimWrapped(L.T("chart.recordedNetHelp"));
         Ui.DailyActivityChart("##gl_bars", d.Daily, 150);
 
         ImGui.Spacing();
