@@ -17,6 +17,14 @@ public sealed class MainWindow : Window
     private readonly ChatTracker chat;
     private readonly Configuration config;
 
+    private static readonly string[] DefaultCompactCards = ["card.gil", "card.retainer", "card.walletChange", "card.recordedNet"];
+    private readonly TitleBarButton overviewToggle;
+    private string[]? compactCards;
+    private Vector2? lastWindowSize;
+    private Vector2? nextWindowSize;
+    private float compactMinWidth = 260;
+    private float compactHeight = 160;
+
     private string? charFilter; // null = alle Charaktere
     private int rangeIdx = 1;
     private const int CustomRange = 4;
@@ -62,6 +70,7 @@ public sealed class MainWindow : Window
 
     // Zwischengespeicherte Auswertungen: nur bei Änderungen (Filter/Daten) oder alle paar Sekunden neu berechnet.
     private readonly Cache<OverviewData> overviewCache = new();
+    private readonly Cache<OverviewCharts> overviewChartsCache = new();
     private readonly Cache<ReconcileView> reconcileCache = new();
     private readonly Cache<ReconcileDetails> reconcileDetailsCache = new();
     private readonly Cache<List<LedgerEntry>> salesCache = new();
@@ -160,17 +169,58 @@ public sealed class MainWindow : Window
         pathExport = config.ExportDirectory;
         scopeCustom = config.TooltipCustomScope;
 
-        Size = new Vector2(980, 640);
-        SizeCondition = ImGuiCond.FirstUseEver;
+        overviewToggle = new TitleBarButton
+        {
+            Icon = CompactOverviewIcon(),
+            ShowTooltip = () => ImGui.SetTooltip(L.T(config.CompactOverview ? "overview.expand" : "overview.compact")),
+            Click = _ => SetCompactOverview(!config.CompactOverview),
+        };
+        TitleBarButtons.Add(overviewToggle);
+    }
+
+    public override void PreDraw()
+    {
+        var compact = config.CompactOverview;
+        Size = nextWindowSize ?? (compact ? new Vector2(config.CompactOverviewWidth, compactHeight)
+            : new Vector2(config.FullWindowWidth, config.FullWindowHeight));
+        SizeCondition = nextWindowSize.HasValue ? ImGuiCond.Always : ImGuiCond.FirstUseEver;
+        nextWindowSize = null;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(760, 480),
-            MaximumSize = new Vector2(float.MaxValue, float.MaxValue),
+            MinimumSize = compact ? new Vector2(compactMinWidth, compactHeight) : new Vector2(760, 480),
+            MaximumSize = new Vector2(float.MaxValue, compact ? compactHeight : float.MaxValue),
         };
+        Flags = compact ? ImGuiWindowFlags.NoScrollbar : ImGuiWindowFlags.None;
+    }
+
+    private FontAwesomeIcon CompactOverviewIcon() => config.CompactOverview ? FontAwesomeIcon.Expand : FontAwesomeIcon.Compress;
+
+    private void SetCompactOverview(bool compact)
+    {
+        if (config.CompactOverview == compact) return;
+        if (lastWindowSize is { } previous)
+        {
+            if (compact)
+            {
+                config.FullWindowWidth = previous.X;
+                config.FullWindowHeight = previous.Y;
+            }
+            else
+            {
+                config.CompactOverviewWidth = previous.X;
+            }
+        }
+        lastWindowSize = null;
+        nextWindowSize = compact ? new Vector2(config.CompactOverviewWidth, compactHeight)
+            : new Vector2(config.FullWindowWidth, config.FullWindowHeight);
+        config.CompactOverview = compact;
+        overviewToggle.Icon = CompactOverviewIcon();
+        config.Save();
     }
 
     public void ShowSettings()
     {
+        SetCompactOverview(false);
         selectSettings = true;
         IsOpen = true;
     }
@@ -201,7 +251,9 @@ public sealed class MainWindow : Window
         long Retainer,
         long? WalletChange,
         bool PartialWalletHistory,
-        Totals Totals,
+        Totals Totals);
+
+    private sealed record OverviewCharts(
         List<(DateTime Day, long Income, long Expenses, long? WalletChange)> Daily,
         List<(DateTime T, double V)> Wealth);
 
@@ -428,8 +480,15 @@ public sealed class MainWindow : Window
 
     public override void Draw()
     {
+        lastWindowSize = ImGui.GetWindowSize() / ImGuiHelpers.GlobalScale;
         DrawHeader();
         ImGui.Spacing();
+
+        if (config.CompactOverview)
+        {
+            DrawCompactOverview();
+            return;
+        }
 
         (string Key, Action Draw)[] tabs =
         [
@@ -1137,7 +1196,7 @@ public sealed class MainWindow : Window
 
     // ---------- Übersicht ----------
 
-    private void DrawOverview()
+    private SummaryCard[] OverviewCards()
     {
         var ch = SelectedChar();
         var range = SelectedPeriod();
@@ -1150,34 +1209,97 @@ public sealed class MainWindow : Window
                 g, r,
                 ledger.GetWalletChange(ch, range),
                 coverage?.Any(row => row.PartialCoverage || row.Wallet == null) == true,
-                ledger.GetTotals(ch, range),
-                ledger.GetDaily(ch, range),
-                ledger.GetWealthSeries(ch, range));
+                ledger.GetTotals(ch, range));
         });
 
         var totals = d.Totals;
         var period = PeriodLabel();
-        Summary(new("card.gil", Ui.Gil(d.Gil), Ui.Gold, L.T("filter.currentBalance")),
+        var avg = totals.SaleCount > 0 ? totals.Sales / totals.SaleCount : 0;
+        return
+        [
+            new("card.gil", Ui.Gil(d.Gil), Ui.Gold, L.T("filter.currentBalance")),
             new("card.retainer", Ui.Gil(d.Retainer), Ui.Accent, L.T("card.retainerSub")),
             new("card.wealth", Ui.Gil(d.Gil + d.Retainer), Ui.Accent, L.T("filter.currentBalance")),
             new("card.walletChange", d.WalletChange is long change ? Ui.Signed(change) : "–",
                 Ui.SignColor(d.WalletChange.GetValueOrDefault()), !range.UntilUtc.HasValue ? period
                     : d.WalletChange == null ? L.T("reconcile.unavailable")
-                    : d.PartialWalletHistory ? L.T("reconcile.partial") : period));
-
-        var avg = totals.SaleCount > 0 ? totals.Sales / totals.SaleCount : 0;
-        Summary(new("card.income", Ui.Gil(totals.Income), Ui.Good, L.F("card.transactionCount", totals.IncomeCount)),
+                    : d.PartialWalletHistory ? L.T("reconcile.partial") : period),
+            new("card.income", Ui.Gil(totals.Income), Ui.Good, L.F("card.transactionCount", totals.IncomeCount)),
             new("card.expenses", Ui.Gil(totals.Expenses), Ui.Bad, L.F("card.transactionCount", totals.ExpenseCount)),
             new("card.recordedNet", Ui.Signed(totals.Net), Ui.SignColor(totals.Net), period),
-            new("card.avg", Ui.Gil(avg), Ui.Accent));
+            new("card.avg", Ui.Gil(avg), Ui.Accent),
+        ];
+    }
+
+    private void DrawOverview()
+    {
+        var cards = OverviewCards();
+        Summary(cards[..4]);
+        Summary(cards[4..]);
+
+        var ch = SelectedChar();
+        var range = SelectedPeriod();
+        var charts = overviewChartsCache.Get(BaseKey(), () => new OverviewCharts(
+            ledger.GetDaily(ch, range), ledger.GetWealthSeries(ch, range)));
 
         ImGui.Spacing();
-        TextDimWrapped(L.F("chart.daily", period));
-        Ui.DailyActivityChart("##gl_bars", d.Daily, 150);
+        TextDimWrapped(L.F("chart.daily", PeriodLabel()));
+        Ui.DailyActivityChart("##gl_bars", charts.Daily, 150);
 
         ImGui.Spacing();
         ImGui.TextColored(Ui.Dim, L.T("chart.wealth"));
-        Ui.LineChart("##gl_wealth", d.Wealth, 190, Ui.Gold);
+        Ui.LineChart("##gl_wealth", charts.Wealth, 190, Ui.Gold);
+    }
+
+    private void DrawCompactOverview()
+    {
+        var cards = OverviewCards();
+        var slots = compactCards ??= LoadCompactCards(cards);
+        var visible = slots.Select(key => cards.First(card => card.Key == key)).ToArray();
+        var scale = ImGuiHelpers.GlobalScale;
+        var gap = 10 * scale;
+        var width = ImGui.GetContentRegionAvail().X;
+        var padding = ImGui.GetStyle().WindowPadding;
+        var textWidth = MathF.Ceiling(visible.Max(card => Ui.CardTextWidth(L.T(card.Key), card.Value)));
+        var minCardWidth = Math.Max(170 * scale, textWidth);
+        var columns = Math.Clamp((int)((width + gap) / (minCardWidth + gap)), 1, slots.Length);
+        var cardWidth = (width - gap * (columns - 1)) / columns;
+        var hint = L.T("overview.replaceHint");
+
+        for (var i = 0; i < visible.Length; i++)
+        {
+            if (i % columns != 0) ImGui.SameLine(0, gap);
+            ImGui.PushID(i);
+            var card = visible[i];
+            Ui.Card(L.T(card.Key), card.Value, card.Color, cardWidth, card.Color, card.Detail, hint: hint);
+            if (ImGui.BeginPopupContextItem("##compactCard", ImGuiPopupFlags.MouseButtonRight))
+            {
+                ImGui.TextDisabled(L.T("overview.replace"));
+                ImGui.Separator();
+                foreach (var choice in cards)
+                {
+                    if (slots.Contains(choice.Key) || !ImGui.MenuItem(L.T(choice.Key))) continue;
+                    slots[i] = choice.Key;
+                    config.CompactOverviewCards = slots.ToArray();
+                    config.Save();
+                    break;
+                }
+                ImGui.EndPopup();
+            }
+            ImGui.PopID();
+        }
+
+        // Apply the measured height next frame so wrapping follows the window width without locking the resize grip.
+        var viewport = ImGui.GetWindowViewport();
+        compactMinWidth = Math.Max(260, (textWidth + 2 * padding.X) / scale);
+        compactHeight = MathF.Ceiling(Math.Min(ImGui.GetCursorPosY() + padding.Y, viewport.WorkSize.Y) / scale);
+    }
+
+    private string[] LoadCompactCards(SummaryCard[] cards)
+    {
+        var saved = config.CompactOverviewCards;
+        return saved is { Length: 4 } && saved.Distinct().Count() == saved.Length &&
+            saved.All(key => cards.Any(card => card.Key == key)) ? saved.ToArray() : DefaultCompactCards.ToArray();
     }
 
     // ---------- Retainer ----------

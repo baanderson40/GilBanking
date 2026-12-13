@@ -49,6 +49,9 @@ internal static class Ui
 
     // ---------- Karten ----------
 
+    internal static float CardTextWidth(string title, string value) =>
+        Math.Max(ImGui.CalcTextSize(title).X, ImGui.CalcTextSize(value).X * 1.45f) + 22 * ImGuiHelpers.GlobalScale;
+
     public static bool Card(string title, string value, Vector4 valueColor, float width, Vector4? accent = null,
         string? sub = null, string? buttonId = null, bool selected = false, string? hint = null)
     {
@@ -76,7 +79,7 @@ internal static class Ui
         if (hovered)
         {
             if (buttonId != null) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-            var clipped = Math.Max(ImGui.CalcTextSize(title).X, ImGui.CalcTextSize(value).X * 1.45f) > width - 22 * s ||
+            var clipped = CardTextWidth(title, value) > width ||
                 (sub != null && ImGui.CalcTextSize(sub).X > width - 22 * s);
             if (clipped)
             {

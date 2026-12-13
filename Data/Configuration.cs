@@ -20,6 +20,12 @@ public sealed class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 2;
 
+    public bool CompactOverview { get; set; }
+    public string[]? CompactOverviewCards { get; set; }
+    public float CompactOverviewWidth { get; set; } = 760;
+    public float FullWindowWidth { get; set; } = 980;
+    public float FullWindowHeight { get; set; } = 640;
+
     /// <summary>Verkäufe aus Systemnachrichten im Chat erkennen.</summary>
     public bool TrackChatSales { get; set; } = true;
 

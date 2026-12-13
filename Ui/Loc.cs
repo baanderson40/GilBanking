@@ -61,6 +61,10 @@ internal static class L
         ["settings.nav.storage"] = A("Storage", "Speicherorte", "Stockage"),
 
         // ---- Übersicht ----
+        ["overview.compact"] = A("Compact overview", "Kompakte Übersicht", "Aperçu compact"),
+        ["overview.expand"] = A("Expand to full window", "Vollständiges Fenster anzeigen", "Agrandir la fenêtre"),
+        ["overview.replace"] = A("Replace with…", "Ersetzen durch …", "Remplacer par…"),
+        ["overview.replaceHint"] = A("Right-click to replace this card.", "Rechtsklick, um diese Karte zu ersetzen.", "Clic droit pour remplacer cette carte."),
         ["card.gil"] = A("Gil (character)", "Gil (Charakter)", "Gils (personnage)"),
         ["card.retainer"] = A("Retainer gil", "Retainer-Gil", "Gils des servants"),
         ["card.retainerSub"] = A("last known value", "zuletzt bekannter Stand", "dernière valeur connue"),
