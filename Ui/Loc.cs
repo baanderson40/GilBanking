@@ -28,8 +28,8 @@ internal static class L
             "Ouvrir/fermer Gil-Banking. Avec « settings » : directement aux paramètres."),
 
         // ---- Kopfzeile / Filter ----
-        ["header.notLoggedIn"] = A("not logged in", "nicht eingeloggt", "non connecté"),
         ["header.character"] = A("Character", "Charakter", "Personnage"),
+        ["header.filters"] = A("Filters", "Filter", "Filtres"),
         ["header.period"] = A("Period", "Zeitraum", "Période"),
         ["range.today"] = A("Today", "Heute", "Aujourd'hui"),
         ["range.7"] = A("7 days", "7 Tage", "7 jours"),
@@ -56,6 +56,10 @@ internal static class L
         ["tab.sales"] = A("Sales & purchases", "Verkäufe & Einkäufe", "Ventes & achats"),
         ["tab.items"] = A("Items", "Items", "Objets"),
         ["tab.settings"] = A("Settings", "Einstellungen", "Paramètres"),
+        ["section.appearance"] = A("Appearance", "Darstellung", "Apparence"),
+        ["appearance.theme"] = A("Theme", "Design", "Thème"),
+        ["theme.eorzeaDark"] = A("Eorzea Dark", "Eorzea-Dunkel", "Éorzéa sombre"),
+        ["theme.ishgardFrost"] = A("Ishgard Frost", "Ishgarder Frost", "Givre d’Ishgard"),
         ["settings.nav.market"] = A("Market Data", "Marktdaten", "Données de marché"),
         ["settings.nav.tooltip"] = A("Price Tooltip", "Preis-Tooltip", "Infobulle de prix"),
         ["settings.nav.storage"] = A("Storage", "Speicherorte", "Stockage"),

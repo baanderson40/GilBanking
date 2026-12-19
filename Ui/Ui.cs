@@ -11,14 +11,16 @@ namespace GilBanking.Windows;
 /// <summary>Gemeinsame Farben, Formatierung und selbstgezeichnete Karten/Diagramme.</summary>
 internal static class Ui
 {
-    public static readonly Vector4 Accent = new(0.30f, 0.78f, 0.69f, 1f);
-    public static readonly Vector4 Gold = new(1.00f, 0.82f, 0.35f, 1f);
-    public static readonly Vector4 Good = new(0.45f, 0.87f, 0.50f, 1f);
-    public static readonly Vector4 Bad = new(0.96f, 0.42f, 0.42f, 1f);
-    public static readonly Vector4 Dim = new(0.62f, 0.65f, 0.70f, 1f);
-    public static readonly Vector4 Text = new(0.92f, 0.93f, 0.95f, 1f);
-    public static readonly Vector4 CardBg = new(0.12f, 0.13f, 0.16f, 1f);
-    public static readonly Vector4 Grid = new(1f, 1f, 1f, 0.07f);
+    internal static WindowTheme? Theme { get; set; }
+
+    public static Vector4 Accent => Theme?.Accent ?? new(0.30f, 0.78f, 0.69f, 1f);
+    public static Vector4 Gold => Theme?.Gold ?? new(1.00f, 0.82f, 0.35f, 1f);
+    public static Vector4 Good => Theme?.Good ?? new(0.45f, 0.87f, 0.50f, 1f);
+    public static Vector4 Bad => Theme?.Bad ?? new(0.96f, 0.42f, 0.42f, 1f);
+    public static Vector4 Dim => Theme?.Dim ?? new(0.62f, 0.65f, 0.70f, 1f);
+    public static Vector4 Text => Theme?.Text ?? new(0.92f, 0.93f, 0.95f, 1f);
+    private static Vector4 CardBg => Theme?.Card ?? new(0.12f, 0.13f, 0.16f, 1f);
+    private static Vector4 Grid => Theme?.Grid ?? new(1f, 1f, 1f, 0.07f);
 
     private static uint U(Vector4 c) => ImGui.GetColorU32(c);
 
@@ -64,8 +66,11 @@ internal static class Ui
         else clicked = ImGui.InvisibleButton(buttonId, size);
         var hovered = ImGui.IsItemHovered();
         var stripe = accent ?? Accent;
-        var background = selected ? Vector4.Lerp(CardBg, stripe, 0.22f)
-            : hovered && buttonId != null ? Vector4.Lerp(CardBg, stripe, 0.09f) : CardBg;
+        var baseColor = Theme is { } theme
+            ? valueColor == theme.Good ? theme.IncomeSurface : valueColor == theme.Bad ? theme.ExpenseSurface : CardBg
+            : CardBg;
+        var background = selected ? Vector4.Lerp(baseColor, stripe, 0.22f)
+            : hovered && buttonId != null ? Vector4.Lerp(baseColor, stripe, 0.09f) : baseColor;
 
         dl.AddRectFilled(p, p + size, U(background), 8 * s);
         dl.AddRectFilled(p, new Vector2(p.X + 4 * s, p.Y + size.Y), U(stripe), 8 * s, ImDrawFlags.RoundCornersLeft);
@@ -191,7 +196,7 @@ internal static class Ui
             foreach (var m in mapped)
                 if (Math.Abs(m.P.X - mx) < Math.Abs(best.P.X - mx)) best = m;
 
-            dl.AddLine(new Vector2(best.P.X, plot0.Y), new Vector2(best.P.X, plot1.Y), U(new Vector4(1, 1, 1, 0.25f)), 1f);
+            dl.AddLine(new Vector2(best.P.X, plot0.Y), new Vector2(best.P.X, plot1.Y), U(Text with { W = 0.25f }), 1f);
             dl.AddCircleFilled(best.P, 4 * s, U(color));
             ImGui.SetTooltip($"{Timestamp(best.T)}\n{Gil((long)best.V)} Gil");
         }

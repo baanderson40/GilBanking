@@ -19,6 +19,8 @@ public sealed class MainWindow : Window
 
     private static readonly string[] DefaultCompactCards = ["card.gil", "card.retainer", "card.walletChange", "card.recordedNet"];
     private readonly TitleBarButton overviewToggle;
+    private readonly TitleBarButton compactFilters;
+    private Vector2? compactFilterAnchor;
     private string[]? compactCards;
     private Vector2? lastWindowSize;
     private Vector2? nextWindowSize;
@@ -176,6 +178,15 @@ public sealed class MainWindow : Window
             Click = _ => SetCompactOverview(!config.CompactOverview),
         };
         TitleBarButtons.Add(overviewToggle);
+        compactFilters = new TitleBarButton
+        {
+            Icon = FontAwesomeIcon.Filter,
+            Priority = -1,
+            ShowTooltip = () => ImGui.SetTooltip($"{L.T("header.filters")}\n" +
+                $"{L.T("header.character")}: {charFilter ?? L.T("all")}\n{L.T("header.period")}: {PeriodLabel()}"),
+            Click = _ => compactFilterAnchor = ImGui.GetItemRectMax(),
+        };
+        if (config.CompactOverview) TitleBarButtons.Add(compactFilters);
     }
 
     public override void PreDraw()
@@ -191,6 +202,15 @@ public sealed class MainWindow : Window
             MaximumSize = new Vector2(float.MaxValue, compact ? compactHeight : float.MaxValue),
         };
         Flags = compact ? ImGuiWindowFlags.NoScrollbar : ImGuiWindowFlags.None;
+        var theme = WindowTheme.Get(config.Theme);
+        theme.PushStyle();
+        Ui.Theme = theme;
+    }
+
+    public override void PostDraw()
+    {
+        Ui.Theme?.PopStyle();
+        Ui.Theme = null;
     }
 
     private FontAwesomeIcon CompactOverviewIcon() => config.CompactOverview ? FontAwesomeIcon.Expand : FontAwesomeIcon.Compress;
@@ -215,6 +235,13 @@ public sealed class MainWindow : Window
             : new Vector2(config.FullWindowWidth, config.FullWindowHeight);
         config.CompactOverview = compact;
         overviewToggle.Icon = CompactOverviewIcon();
+        if (compact)
+            TitleBarButtons.Add(compactFilters);
+        else
+        {
+            TitleBarButtons.Remove(compactFilters);
+            compactFilterAnchor = null;
+        }
         config.Save();
     }
 
@@ -481,14 +508,15 @@ public sealed class MainWindow : Window
     public override void Draw()
     {
         lastWindowSize = ImGui.GetWindowSize() / ImGuiHelpers.GlobalScale;
-        DrawHeader();
-        ImGui.Spacing();
-
         if (config.CompactOverview)
         {
+            DrawCompactFilters();
             DrawCompactOverview();
             return;
         }
+
+        DrawHeader();
+        ImGui.Spacing();
 
         (string Key, Action Draw)[] tabs =
         [
@@ -1031,7 +1059,6 @@ public sealed class MainWindow : Window
     private void DrawHeader()
     {
         var s = ImGuiHelpers.GlobalScale;
-        var name = tracker.CharacterKey ?? L.T("header.notLoggedIn");
         var start = ImGui.GetCursorPosX();
         var available = ImGui.GetContentRegionAvail().X;
         var gap = ImGui.GetStyle().ItemSpacing.X;
@@ -1040,32 +1067,53 @@ public sealed class MainWindow : Window
         var periodWidth = 120 * s;
         var periodGroup = ImGui.CalcTextSize(periodLabel).X + gap + periodWidth;
         var characterFixed = ImGui.CalcTextSize(characterLabel).X + gap;
-        var nameSpace = available - characterFixed - 120 * s - periodGroup - 3 * gap;
-        if (nameSpace >= 110 * s)
-        {
-            var nameWidth = Math.Min(ImGui.CalcTextSize(name).X, Math.Min(nameSpace, available * 0.33f));
-            var nameOrigin = ImGui.GetCursorPosX();
-            ImGui.TextColored(Ui.Dim, Ellipsize(name, nameWidth));
-            if (ImGui.IsItemHovered() && ImGui.CalcTextSize(name).X > nameWidth) ImGui.SetTooltip(name);
-            ImGui.SameLine(nameOrigin + nameWidth + 2 * gap);
-        }
-        else
-        {
-            ImGui.TextColored(Ui.Dim, Ellipsize(name, available));
-            if (ImGui.IsItemHovered() && ImGui.CalcTextSize(name).X > available) ImGui.SetTooltip(name);
-        }
-
         var wrapFilters = available < characterFixed + 100 * s + periodGroup + 2 * gap;
-        var characterWidth = Math.Max(1, start + available - ImGui.GetCursorPosX() - characterFixed -
-            (wrapFilters ? 0 : periodGroup + gap));
-        var items = new List<string> { L.T("all") };
-        items.AddRange(charsCache.Get(ledger.Revision.ToString(), ledger.Characters, 5000));
+        var characterWidth = Math.Max(1, available - characterFixed - (wrapFilters ? 0 : periodGroup + gap));
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Ui.Dim, characterLabel);
         ImGui.SameLine();
-        ImGui.SetNextItemWidth(characterWidth);
+        DrawCharacterPicker(characterWidth);
+
+        if (!wrapFilters) ImGui.SameLine(start + available - periodGroup);
+        else ImGui.SetCursorPosX(start + Math.Max(0, available - periodGroup));
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Ui.Dim, periodLabel);
+        ImGui.SameLine();
+        DrawCalendar(DrawPeriodPicker(periodWidth));
+    }
+
+    private void DrawCompactFilters()
+    {
+        const string popup = "##compact_filters";
+        if (compactFilterAnchor is { } anchor)
+        {
+            compactFilterAnchor = null;
+            ImGui.OpenPopup(popup);
+            ImGui.SetNextWindowPos(anchor, ImGuiCond.Appearing, new Vector2(1, 0));
+        }
+
+        var openCalendar = false;
+        if (ImGui.BeginPopup(popup))
+        {
+            var pickerWidth = 220 * ImGuiHelpers.GlobalScale;
+            ImGui.TextUnformatted(L.T("header.character"));
+            DrawCharacterPicker(pickerWidth);
+            ImGui.TextUnformatted(L.T("header.period"));
+            openCalendar = DrawPeriodPicker(pickerWidth);
+            if (openCalendar) ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+        }
+        DrawCalendar(openCalendar);
+    }
+
+    private void DrawCharacterPicker(float width)
+    {
+        var items = new List<string> { L.T("all") };
+        items.AddRange(charsCache.Get(ledger.Revision.ToString(), ledger.Characters, 5000));
         var character = charFilter ?? items[0];
-        if (ImGui.BeginCombo("##gl_char", Ellipsize(character, characterWidth - ImGui.GetFrameHeight() - 2 * gap)))
+        var gap = ImGui.GetStyle().ItemSpacing.X;
+        ImGui.SetNextItemWidth(width);
+        if (ImGui.BeginCombo("##gl_char", Ellipsize(character, width - ImGui.GetFrameHeight() - 2 * gap)))
         {
             for (var i = 0; i < items.Count; i++)
                 if (ImGui.Selectable(items[i], charFilter == (i == 0 ? null : items[i])))
@@ -1073,15 +1121,14 @@ public sealed class MainWindow : Window
             ImGui.EndCombo();
         }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(character);
+    }
 
-        if (!wrapFilters) ImGui.SameLine(start + available - periodGroup);
-        else ImGui.SetCursorPosX(start + Math.Max(0, available - periodGroup));
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Ui.Dim, periodLabel);
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(periodWidth);
+    private bool DrawPeriodPicker(float width)
+    {
+        var gap = ImGui.GetStyle().ItemSpacing.X;
+        ImGui.SetNextItemWidth(width);
         var openCalendar = false;
-        if (ImGui.BeginCombo("##gl_range", Ellipsize(PeriodLabel(compact: true), periodWidth - ImGui.GetFrameHeight() - 2 * gap)))
+        if (ImGui.BeginCombo("##gl_range", Ellipsize(PeriodLabel(compact: true), width - ImGui.GetFrameHeight() - 2 * gap)))
         {
             var ranges = Ranges();
             for (var i = 0; i < ranges.Length; i++)
@@ -1093,7 +1140,7 @@ public sealed class MainWindow : Window
             ImGui.EndCombo();
         }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(PeriodLabel());
-        DrawCalendar(openCalendar);
+        return openCalendar;
     }
 
     private static string Ellipsize(string text, float width)
@@ -2149,6 +2196,7 @@ public sealed class MainWindow : Window
     {
         (string Key, string Label, Action Draw)[] sections =
         [
+            ("section.appearance", L.T("section.appearance"), DrawAppearanceSettings),
             ("section.chars", L.T("section.chars"), DrawCharacterSettings),
             ("section.data", L.T("section.data"), DrawDataSettings),
             ("section.detection", L.T("section.detection"), DrawDetectionSettings),
@@ -2185,6 +2233,21 @@ public sealed class MainWindow : Window
         }
         ImGui.EndChild();
         settingsSection = nextSection;
+    }
+
+    private void DrawAppearanceSettings()
+    {
+        var selected = WindowTheme.Get(config.Theme);
+        var theme = selected == WindowTheme.EorzeaDark ? 0 : 1;
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(L.T("appearance.theme"));
+        ImGui.SameLine();
+        if (Combo("##theme", 180 * ImGuiHelpers.GlobalScale,
+            [L.T(WindowTheme.EorzeaDark.Label), L.T(WindowTheme.IshgardFrost.Label)], ref theme))
+        {
+            config.Theme = (theme == 0 ? WindowTheme.EorzeaDark : WindowTheme.IshgardFrost).Id;
+            config.Save();
+        }
     }
 
     private void DrawReconcileSettings()
@@ -2713,7 +2776,7 @@ public sealed class MainWindow : Window
 
         ImGui.Spacing();
         ImGui.BeginDisabled(ledger.ProtectSales);
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.55f, 0.18f, 0.18f, 1f));
+        ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Lerp(ImGui.GetStyle().Colors[(int)ImGuiCol.Button], Ui.Bad, 0.25f));
         if (ImGui.Button(L.T("btn.deleteAll") + "##gl_delall") && ImGui.GetIO().KeyCtrl) ledger.ClearAll();
         ImGui.PopStyleColor();
         ImGui.EndDisabled();
@@ -2733,7 +2796,7 @@ public sealed class MainWindow : Window
             ImGui.SameLine();
             var isCurrent = c == current;
             ImGui.BeginDisabled(isCurrent || ledger.ProtectSales);
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.55f, 0.18f, 0.18f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Lerp(ImGui.GetStyle().Colors[(int)ImGuiCol.Button], Ui.Bad, 0.25f));
             if (ImGui.SmallButton(L.T("btn.removeChar")) && ImGui.GetIO().KeyCtrl && ImGui.GetIO().KeyShift)
                 removeChar = c;
             ImGui.PopStyleColor();

@@ -20,6 +20,7 @@ public sealed class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 2;
 
+    public string Theme { get; set; } = "eorzea-dark";
     public bool CompactOverview { get; set; }
     public string[]? CompactOverviewCards { get; set; }
     public float CompactOverviewWidth { get; set; } = 760;
