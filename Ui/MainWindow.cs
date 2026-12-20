@@ -12,6 +12,8 @@ namespace GilBanking.Windows;
 
 public sealed class MainWindow : Window
 {
+    private const string WindowTitle = "Gil-Banking";
+    private const string WindowId = "###GilBankingMain";
     private readonly Ledger ledger;
     private readonly GilTracker tracker;
     private readonly ChatTracker chat;
@@ -73,6 +75,7 @@ public sealed class MainWindow : Window
     // Zwischengespeicherte Auswertungen: nur bei Änderungen (Filter/Daten) oder alle paar Sekunden neu berechnet.
     private readonly Cache<OverviewData> overviewCache = new();
     private readonly Cache<OverviewCharts> overviewChartsCache = new();
+    private readonly Cache<string> collapsedWealthCache = new();
     private readonly Cache<ReconcileView> reconcileCache = new();
     private readonly Cache<ReconcileDetails> reconcileDetailsCache = new();
     private readonly Cache<List<LedgerEntry>> salesCache = new();
@@ -155,7 +158,7 @@ public sealed class MainWindow : Window
 
     public MainWindow(Ledger ledger, GilTracker tracker, ChatTracker chat, Configuration config, DealScanner deals,
                       PriceCache prices, LocalMarket local)
-        : base("Gil-Banking###GilBankingMain")
+        : base(WindowTitle + WindowId)
     {
         this.ledger = ledger;
         this.tracker = tracker;
@@ -191,6 +194,21 @@ public sealed class MainWindow : Window
 
     public override void PreDraw()
     {
+        var window = ImGuiP.FindWindowByName(WindowTitle + WindowId);
+        if (!window.IsNull && window.Collapsed)
+        {
+            var wealth = collapsedWealthCache.Get($"{ledger.Revision}|{charFilter}|{L.Culture.Name}", () =>
+            {
+                var (wallet, retainer) = ledger.LatestWealth(SelectedChar());
+                return Ui.CompactWealth(wallet + retainer);
+            });
+            WindowName = $"{WindowTitle} · {wealth}{WindowId}";
+        }
+        else
+        {
+            WindowName = WindowTitle + WindowId;
+        }
+
         var compact = config.CompactOverview;
         Size = nextWindowSize ?? (compact ? new Vector2(config.CompactOverviewWidth, compactHeight)
             : new Vector2(config.FullWindowWidth, config.FullWindowHeight));

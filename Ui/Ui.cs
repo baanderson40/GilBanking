@@ -40,6 +40,16 @@ internal static class Ui
 
     public static Vector4 SignColor(long v) => v > 0 ? Good : v < 0 ? Bad : Dim;
 
+    public static string CompactWealth(long gil)
+    {
+        var magnitude = Math.Abs((decimal)gil);
+        if (magnitude >= 999_500) return $"{RoundTo(1_000_000):0}M";
+        if (magnitude >= 950) return $"{RoundTo(1_000):0}K";
+        return magnitude >= 100 ? $"{RoundTo(100) * 100:0}" : $"{gil}";
+
+        decimal RoundTo(long unit) => Math.Round((decimal)gil / unit, MidpointRounding.AwayFromZero);
+    }
+
     public static string Abbrev(double v)
     {
         var a = Math.Abs(v);
