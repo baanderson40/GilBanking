@@ -223,7 +223,7 @@ internal static class Ui
         dl.AddRectFilled(p0, p0 + size, U(CardBg), 8 * s);
         ImGui.InvisibleButton(id, size);
 
-        if (days.Count == 0 || days.All(d => d.Income == 0 && d.Expenses == 0 && !d.WalletChange.HasValue))
+        if (days.All(d => d.Income == 0 && d.Expenses == 0 && d.WalletChange.GetValueOrDefault() == 0))
         {
             dl.AddText(p0 + new Vector2(14 * s, size.Y / 2 - 8 * s), U(Dim), L.T("chart.noActivity"));
             return;
@@ -232,8 +232,8 @@ internal static class Ui
         var plot0 = p0 + new Vector2(66 * s, 14 * s);
         var plot1 = p0 + size - new Vector2(16 * s, 26 * s);
 
-        var max = Math.Max(0, days.Max(d => Math.Max(d.Income - d.Expenses, d.WalletChange ?? 0)));
-        var min = Math.Min(0, days.Min(d => Math.Min(d.Income - d.Expenses, d.WalletChange ?? 0)));
+        var max = Math.Max(0, days.Max(d => d.Income - d.Expenses));
+        var min = Math.Min(0, days.Min(d => d.Income - d.Expenses));
         if (min == max) max = 1;
         var range = max - min;
         float Y(long value) => (float)(plot1.Y - (double)(value - min) / range * (plot1.Y - plot0.Y));
@@ -274,28 +274,16 @@ internal static class Ui
             }
         }
 
-        Vector2? previous = null;
-        for (var i = 0; i < days.Count; i++)
-        {
-            if (days[i].WalletChange is not long change)
-            {
-                previous = null;
-                continue;
-            }
-
-            var point = new Vector2(plot0.X + slot * (i + 0.5f), Y(change));
-            if (previous is { } last) dl.AddLine(last, point, U(Gold), 2 * s);
-            dl.AddCircleFilled(point, (hovered == i ? 4 : 2.5f) * s, U(Gold));
-            previous = point;
-        }
-
         if (hovered >= 0)
         {
             var d = days[hovered];
-            ImGui.SetTooltip(L.F("bar.tip",
+            var net = d.Income - d.Expenses;
+            var tip = L.F("bar.tip",
                 $"{d.Day.ToString("dddd", L.Culture)}, {DateLabel(d.Day)}",
-                Gil(d.Income), Gil(d.Expenses), Signed(d.Income - d.Expenses),
-                d.WalletChange is long change ? Signed(change) : L.T("chart.noWallet")));
+                Gil(d.Income), Gil(d.Expenses), Signed(net));
+            if (d.WalletChange is long change && change != net)
+                tip += "\n" + L.F("bar.tipWallet", Signed(change));
+            ImGui.SetTooltip(tip);
         }
     }
 }
