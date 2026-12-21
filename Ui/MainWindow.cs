@@ -1581,7 +1581,7 @@ public sealed class MainWindow : Window
                 var itemDetail = PayoutTooltip(e);
                 if (!string.IsNullOrEmpty(e.Note))
                     itemDetail = itemDetail == null ? e.Note : $"{e.Note}\n{itemDetail}";
-                TableCell(L.ItemName(e.ItemName) + (e.IsHq ? " ★" : ""), detail: itemDetail);
+                TableCell(L.ItemName(e.ItemName) + Ui.HqSuffix(e.IsHq), detail: itemDetail);
                 PayoutContext(e);
                 var combined = e.ItemName == SpecialItems.MarketPurchaseBatch;
                 TableCell(combined ? "–" : e.Quantity.ToString());
@@ -2922,7 +2922,7 @@ public sealed class MainWindow : Window
             {
                 foreach (var (debit, log) in marketRepairPreview)
                     ImGui.TextUnformatted($"{Ui.Timestamp(debit.TimeUtc)} · {debit.Character} · {log.Quantity} × {L.ItemName(log.ItemName)}" +
-                        $"{(log.IsHq ? " ★" : "")} · {Ui.Gil(debit.TotalGil)} gil");
+                        $"{Ui.HqSuffix(log.IsHq)} · {Ui.Gil(debit.TotalGil)} gil");
             }
             ImGui.EndChild();
             if (marketRepairStale) TextDimWrapped(L.T("marketRepair.stale"));

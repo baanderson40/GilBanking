@@ -337,7 +337,7 @@ public sealed unsafe class ItemTooltip
             lastSize = ImGui.GetWindowSize();
             ImGui.TextColored(Ui.Accent, "Gil-Banking");
             ImGui.SameLine();
-            ImGui.TextColored(Ui.Dim, "· " + name + (hq ? " ★" : ""));
+            ImGui.TextColored(Ui.Dim, "· " + name + Ui.HqSuffix(hq));
             ImGui.Separator();
 
             if (!tradable)

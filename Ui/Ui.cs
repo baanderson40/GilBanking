@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.Text;
 using Dalamud.Interface.Utility;
 
 namespace GilBanking.Windows;
@@ -29,6 +30,13 @@ internal static class Ui
     public static string Gil(long v) => v.ToString("N0", CultureInfo.CurrentCulture);
 
     public static string Signed(long v) => (v > 0 ? "+" : "") + Gil(v);
+
+    public static unsafe string HqSuffix(bool isHq)
+    {
+        if (!isHq) return "";
+        const char glyph = (char)SeIconChar.HighQuality;
+        return ImGui.GetFont().FindGlyphNoFallback(glyph) != null ? " " + glyph : " HQ";
+    }
 
     public static string DateLabel(DateTime localDay) => localDay.ToString("MM'/'dd'/'yy", CultureInfo.InvariantCulture);
 
