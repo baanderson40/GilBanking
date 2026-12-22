@@ -71,14 +71,8 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Bei nicht handelbaren Items (nicht auf dem Marktbrett verkäuflich) kein Tooltip zeigen.</summary>
     public bool TooltipHideUntradable { get; set; } = true;
 
-    /// <summary>Größe des Tooltips (1.0 = normal).</summary>
-    public float TooltipScale { get; set; } = 1.0f;
-
     /// <summary>Tooltip ausblenden, solange diese Tasten gehalten werden (0 aus, 1 Alt, 2 Strg, 3 Umschalt, 4 Strg+Umschalt).</summary>
     public int TooltipHideKey { get; set; } = 0;
-
-    /// <summary>Dem Item-Tooltip des Spiels ausweichen, damit sich beide nicht überdecken.</summary>
-    public bool TooltipAvoidGame { get; set; } = true;
 
     /// <summary>Feste Heimatwelt für den Preisvergleich. Leer = Heimatwelt des eingeloggten Charakters.</summary>
     public string HomeWorld { get; set; } = "";
@@ -107,9 +101,28 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Bei weiter Preisquelle zusätzlich den Preis der eigenen Welt zeigen und die Ersparnis ausrechnen.</summary>
     public bool TooltipCompareHome { get; set; } = true;
 
+    private bool legacyCheapestNq = true;
+    private bool legacyCheapestHq = true;
+    private bool? showHoveredQualityPrice;
+
+    // Read old configs without re-enabling the lowest price if both old rows were disabled.
+    public bool TooltipShowCheapestNq { set => legacyCheapestNq = value; }
+    public bool TooltipShowCheapestHq { set => legacyCheapestHq = value; }
+    public bool TooltipShowHoveredQualityPrice
+    {
+        get => showHoveredQualityPrice ?? (legacyCheapestNq || legacyCheapestHq);
+        set => showHoveredQualityPrice = value;
+    }
+    public bool TooltipShowOtherQualityPrice { get; set; }
+    public bool TooltipShowAverageListed { get; set; } = true;
+    public bool TooltipShowAverageSold { get; set; } = true;
+    public bool TooltipShowVelocity { get; set; } = true;
+    public bool TooltipShowAge { get; set; } = true;
+    public bool TooltipShowLocal { get; set; } = true;
+    public bool TooltipShowOwnAverage { get; set; } = true;
+    public bool TooltipOwnAverageCurrentCharacter { get; set; }
+    public bool TooltipOwnAverageDisplayedPeriod { get; set; }
     public int TooltipDelayMs { get; set; } = 250;
-    public float TooltipOffsetX { get; set; } = -16f;
-    public float TooltipOffsetY { get; set; } = 16f;
 
     /// <summary>Sprache: 0 = automatisch (Dalamud-Sprache), 1 = Englisch, 2 = Deutsch, 3 = Französisch.</summary>
     public int Language { get; set; } = 0;

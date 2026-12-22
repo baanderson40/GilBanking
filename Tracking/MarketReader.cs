@@ -65,7 +65,7 @@ public sealed unsafe class MarketReader : IDisposable
 
     private void Scan()
     {
-        var addr = ItemTooltip.AddonAddress(gameGui.GetAddonByName("ItemSearchResult"));
+        var addr = gameGui.GetAddonByName("ItemSearchResult").Address;
         if (addr == 0)
         {
             Status = L.T("local.st.closed");

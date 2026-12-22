@@ -30,9 +30,9 @@ public sealed class MainWindow : Window
     private float compactHeight = 160;
 
     private string? charFilter; // null = alle Charaktere
-    private int rangeIdx = 1;
+    private sealed record DisplayPeriod(int Index, (DateTime First, DateTime Last)? CustomDates = null);
+    private volatile DisplayPeriod displayPeriod = new(1);
     private const int CustomRange = 4;
-    private (DateTime First, DateTime Last)? customDates;
     private DateTime calendarMonth;
     private DateTime? calendarFirst;
     private DateTime? calendarLast;
@@ -347,7 +347,11 @@ public sealed class MainWindow : Window
 
     private string? SelectedChar() => charFilter;
 
-    private string BaseKey() => $"{ledger.Revision}|{charFilter ?? "*"}|{rangeIdx}|{customDates}|{Clock.TodayKey}|{L.Culture.Name}";
+    private string BaseKey()
+    {
+        var period = displayPeriod;
+        return $"{ledger.Revision}|{charFilter ?? "*"}|{period.Index}|{period.CustomDates}|{Clock.TodayKey}|{L.Culture.Name}";
+    }
 
     private static bool Contains(string? value, string search)
         => (value ?? "").Contains(search, StringComparison.OrdinalIgnoreCase);
@@ -445,18 +449,20 @@ public sealed class MainWindow : Window
         => (world == null || WorldOf(character) == world) &&
            (!retainer.HasValue || retainer.Value == (character, name));
 
-    private LedgerPeriod SelectedPeriod() => rangeIdx switch
+    internal LedgerPeriod SelectedPeriod() => displayPeriod switch
     {
-        0 => Clock.TodayStartUtc, // lokaler Kalendertag; die übrigen Zeiträume sind gleitende Fenster
-        1 => DateTime.UtcNow.AddDays(-7),
-        2 => DateTime.UtcNow.AddDays(-30),
-        CustomRange when customDates is { } dates => LedgerPeriod.LocalDates(dates.First, dates.Last),
+        (0, _) => Clock.TodayStartUtc, // lokaler Kalendertag; die übrigen Zeiträume sind gleitende Fenster
+        (1, _) => DateTime.UtcNow.AddDays(-7),
+        (2, _) => DateTime.UtcNow.AddDays(-30),
+        (CustomRange, { } dates) => LedgerPeriod.LocalDates(dates.First, dates.Last),
         _ => DateTime.MinValue,
     };
 
-    private string PeriodLabel(bool compact = false) => rangeIdx == CustomRange && customDates is { } dates
-        ? FormatDates(dates.First, dates.Last, compact)
-        : Ranges()[rangeIdx];
+    private string PeriodLabel(bool compact = false)
+    {
+        var period = displayPeriod;
+        return period is (CustomRange, { } dates) ? FormatDates(dates.First, dates.Last, compact) : Ranges()[period.Index];
+    }
 
     private static string FormatDates(DateTime first, DateTime last, bool compact)
     {
@@ -1151,9 +1157,9 @@ public sealed class MainWindow : Window
             var ranges = Ranges();
             for (var i = 0; i < ranges.Length; i++)
             {
-                if (!ImGui.Selectable(ranges[i], rangeIdx == i)) continue;
+                if (!ImGui.Selectable(ranges[i], displayPeriod.Index == i)) continue;
                 if (i == CustomRange) openCalendar = true;
-                else rangeIdx = i;
+                else displayPeriod = displayPeriod with { Index = i };
             }
             ImGui.EndCombo();
         }
@@ -1179,7 +1185,7 @@ public sealed class MainWindow : Window
         var today = DateTime.Today;
         if (open)
         {
-            var dates = customDates ?? (today, today);
+            var dates = displayPeriod.CustomDates ?? (today, today);
             calendarFirst = dates.Item1;
             calendarLast = dates.Item2;
             calendarRange = dates.Item1 != dates.Item2;
@@ -1249,8 +1255,7 @@ public sealed class MainWindow : Window
         ImGui.BeginDisabled(!calendarFirst.HasValue || !calendarLast.HasValue);
         if (ImGui.Button(L.T("paths.apply")) && calendarFirst is { } begin && calendarLast is { } end)
         {
-            customDates = (begin, end);
-            rangeIdx = CustomRange;
+            displayPeriod = new DisplayPeriod(CustomRange, (begin, end));
             ImGui.CloseCurrentPopup();
         }
         ImGui.EndDisabled();
@@ -2709,29 +2714,48 @@ public sealed class MainWindow : Window
             }
             TextDimWrapped(L.T("scope.customHelp"));
         }
-        var compare = config.TooltipCompareHome;
-        if (ImGui.Checkbox(L.T("chk.compare"), ref compare))
+        ImGui.Spacing();
+        TextDimWrapped(L.T("tip.visibleLines"));
+        var changed = false;
+        bool ShowLine(string label, bool enabled)
         {
-            config.TooltipCompareHome = compare;
-            config.Save();
+            changed |= ImGui.Checkbox(L.T(label), ref enabled);
+            return enabled;
         }
-        var tipScale = config.TooltipScale;
-        SetSettingsSliderWidth("slider.tipScale");
-        if (ImGui.SliderFloat(L.T("slider.tipScale"), ref tipScale, 0.6f, 2.0f, "%.2f"))
+        config.TooltipShowHoveredQualityPrice = ShowLine("tip.minHoveredQuality", config.TooltipShowHoveredQualityPrice);
+        config.TooltipShowOtherQualityPrice = ShowLine("tip.minOtherQuality", config.TooltipShowOtherQualityPrice);
+        config.TooltipShowAverageListed = ShowLine("tip.avgCur", config.TooltipShowAverageListed);
+        config.TooltipShowAverageSold = ShowLine("tip.avgSold", config.TooltipShowAverageSold);
+        config.TooltipShowVelocity = ShowLine("tip.velocity", config.TooltipShowVelocity);
+        config.TooltipShowAge = ShowLine("tip.showAge", config.TooltipShowAge);
+        config.TooltipCompareHome = ShowLine("chk.compare", config.TooltipCompareHome);
+        config.TooltipShowLocal = ShowLine("tip.own", config.TooltipShowLocal);
+        config.TooltipShowOwnAverage = ShowLine("tip.ownAvg", config.TooltipShowOwnAverage);
+        if (config.TooltipShowOwnAverage)
         {
-            config.TooltipScale = tipScale;
-            config.Save();
+            ImGui.Indent();
+            var characterScope = config.TooltipOwnAverageCurrentCharacter ? 1 : 0;
+            TextDimWrapped(L.T("tip.ownAvgCharacter"));
+            if (Combo("##gl_ownAvgCharacter", 260 * s, [L.T("tip.ownAvgAllCharacters"), L.T("tip.ownAvgCurrentCharacter")], ref characterScope))
+            {
+                config.TooltipOwnAverageCurrentCharacter = characterScope == 1;
+                changed = true;
+            }
+            var periodScope = config.TooltipOwnAverageDisplayedPeriod ? 1 : 0;
+            TextDimWrapped(L.T("tip.ownAvgPeriod"));
+            if (Combo("##gl_ownAvgPeriod", 260 * s, [L.T("range.all"), L.T("tip.ownAvgDisplayedPeriod")], ref periodScope))
+            {
+                config.TooltipOwnAverageDisplayedPeriod = periodScope == 1;
+                changed = true;
+            }
+            ImGui.Unindent();
         }
+        if (changed) config.Save();
+        ImGui.Spacing();
         var hideUntradable = config.TooltipHideUntradable;
         if (ImGui.Checkbox(L.T("chk.hideUntradable"), ref hideUntradable))
         {
             config.TooltipHideUntradable = hideUntradable;
-            config.Save();
-        }
-        var avoid = config.TooltipAvoidGame;
-        if (ImGui.Checkbox(L.T("chk.avoid"), ref avoid))
-        {
-            config.TooltipAvoidGame = avoid;
             config.Save();
         }
         var hideKey = config.TooltipHideKey;
@@ -2749,21 +2773,8 @@ public sealed class MainWindow : Window
             config.TooltipDelayMs = delay;
             config.Save();
         }
-        var ox = config.TooltipOffsetX;
-        SetSettingsSliderWidth("slider.offx");
-        if (ImGui.SliderFloat(L.T("slider.offx"), ref ox, -400f, 400f))
-        {
-            config.TooltipOffsetX = ox;
-            config.Save();
-        }
-        var oy = config.TooltipOffsetY;
-        SetSettingsSliderWidth("slider.offy");
-        if (ImGui.SliderFloat(L.T("slider.offy"), ref oy, -400f, 400f))
-        {
-            config.TooltipOffsetY = oy;
-            config.Save();
-        }
         TextDimWrapped(L.T("tip.help"));
+        TextDimWrapped(L.T("debug.gameTip") + " " + ItemTooltip.GameTooltipDebug);
     }
 
     private static void SetSettingsSliderWidth(string labelKey)

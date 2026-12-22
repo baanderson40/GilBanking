@@ -39,6 +39,7 @@ public sealed class Plugin : IDalamudPlugin
         ICondition condition,
         IClientState clientState,
         IPlayerState playerState,
+        IKeyState keyState,
         IAddonLifecycle addonLifecycle,
         IGameInteropProvider interop,
         IDataManager dataManager,
@@ -90,10 +91,10 @@ public sealed class Plugin : IDalamudPlugin
         retainerMarketReader = new RetainerMarketReader(framework, addonLifecycle, interop, playerState, objectTable,
             tracker, ledger, config);
 
-        itemTooltip = new ItemTooltip(gameGui, objectTable, dataManager, market, ledger, config, localMarket);
-
         deals = new DealScanner(dataManager, market);
         mainWindow = new MainWindow(ledger, tracker, chatTracker, config, deals, prices, localMarket);
+        itemTooltip = new ItemTooltip(gameGui, objectTable, dataManager, framework, addonLifecycle, keyState,
+            market, ledger, config, localMarket, tracker.CurrentKey, mainWindow.SelectedPeriod);
         windows.AddWindow(mainWindow);
 
         var info = new CommandInfo(OnCommand)
@@ -140,6 +141,7 @@ public sealed class Plugin : IDalamudPlugin
         commands.RemoveHandler(ShortCommand);
 
         windows.RemoveAllWindows();
+        itemTooltip.Dispose();
         // Erst die Verbraucher, zuletzt der Universalis-Client (Hintergrundaufgaben dürfen nicht auf einen
         // schon entladenen Client treffen).
         marketReader.Dispose();
