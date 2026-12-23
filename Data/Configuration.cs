@@ -124,6 +124,31 @@ public sealed class Configuration : IPluginConfiguration
     public bool TooltipOwnAverageDisplayedPeriod { get; set; }
     public int TooltipDelayMs { get; set; } = 250;
 
+    // ---- Gil consolidation ----
+    /// <summary>Character (Name@World) that receives the gil. Empty = not set up.</summary>
+    public string ConsolidationMain { get; set; } = "";
+    public long ConsolidationKeepDefault { get; set; } = 1_000_000;
+
+    /// <summary>Per-alt keep overrides. An alt without an entry uses the global keep.</summary>
+    public System.Collections.Generic.Dictionary<string, long> ConsolidationKeep { get; set; } = new();
+
+    /// <summary>Alts left out of consolidation planning. New characters are enabled.</summary>
+    public System.Collections.Generic.HashSet<string> ConsolidationDisabled { get; set; } = new();
+
+    /// <summary>Saved plan per alt: the item to list. Keep overrides live in <see cref="ConsolidationKeep"/>.</summary>
+    public System.Collections.Generic.Dictionary<string, AltPlan> ConsolidationPlans { get; set; } = new();
+    public long ConsolidationMinimum { get; set; } = 100_000;
+    public int ConsolidationTaxPercent { get; set; } = 5;
+
+    /// <summary>Extra the buyer pays on top of the listed price.</summary>
+    public int ConsolidationBuyerTaxPercent { get; set; } = 5;
+
+    /// <summary>Gil an alt keeps on top of its keep amount for the teleports of the trip.</summary>
+    public int ConsolidationTravelReserve { get; set; } = 300;
+
+    /// <summary>Show transfer-linked rows in the Sales and Retainer Market lists and in exports. Hidden by default.</summary>
+    public bool ShowConsolidationRows { get; set; }
+
     /// <summary>Sprache: 0 = automatisch (Dalamud-Sprache), 1 = Englisch, 2 = Deutsch, 3 = Französisch.</summary>
     public int Language { get; set; } = 0;
 
@@ -145,4 +170,15 @@ public sealed class Configuration : IPluginConfiguration
     public int ThinAfterDays { get; set; } = 30;
 
     public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
+}
+
+
+/// <summary>What one alt lists in a batch: one item. The amount is calculated from its gil and keep.</summary>
+public sealed class AltPlan
+{
+    public uint ItemId { get; set; }
+    public string ItemName { get; set; } = "";
+
+    /// <summary>Size of the stack to list (all of it goes into one listing).</summary>
+    public int Quantity { get; set; } = 1;
 }

@@ -65,6 +65,7 @@ public sealed class MainWindow : Window
     private string exportInfo = "";
     private bool selectSettings;
 
+    private readonly ConsolidationView consolidation;
     private string pathData;
     private string pathExport;
     private string pathInfo = "";
@@ -156,8 +157,8 @@ public sealed class MainWindow : Window
     private bool localPathOk = true;
     private string settingsSection = "section.language";
 
-    public MainWindow(Ledger ledger, GilTracker tracker, ChatTracker chat, Configuration config, DealScanner deals,
-                      PriceCache prices, LocalMarket local)
+    internal MainWindow(Ledger ledger, GilTracker tracker, ChatTracker chat, Configuration config, DealScanner deals,
+                      PriceCache prices, LocalMarket local, RetainerLister lister, MarketPurchaser buyer, ConsolidationRun run, MainInventory inventory)
         : base(WindowTitle + WindowId)
     {
         this.ledger = ledger;
@@ -173,6 +174,7 @@ public sealed class MainWindow : Window
         pathData = config.DataDirectory;
         pathExport = config.ExportDirectory;
         scopeCustom = config.TooltipCustomScope;
+        consolidation = new ConsolidationView(ledger, config, lister, buyer, run, inventory);
 
         overviewToggle = new TitleBarButton
         {
@@ -350,7 +352,7 @@ public sealed class MainWindow : Window
     private string BaseKey()
     {
         var period = displayPeriod;
-        return $"{ledger.Revision}|{charFilter ?? "*"}|{period.Index}|{period.CustomDates}|{Clock.TodayKey}|{L.Culture.Name}";
+        return $"{ledger.Revision}|{charFilter ?? "*"}|{period.Index}|{period.CustomDates}|{Clock.TodayKey}|{L.Culture.Name}|{config.ShowConsolidationRows}";
     }
 
     private static bool Contains(string? value, string search)
@@ -545,7 +547,8 @@ public sealed class MainWindow : Window
         (string Key, Action Draw)[] tabs =
         [
             ("overview", DrawOverview), ("sales", DrawSales), ("items", DrawItems), ("expenses", DrawExpenses),
-            ("retainers", DrawRetainers), ("retainerMarket", DrawRetainerMarket), ("settings", DrawSettings),
+            ("retainers", DrawRetainers), ("retainerMarket", DrawRetainerMarket),
+            ("consolidation", consolidation.Draw), ("settings", DrawSettings),
         ];
         var style = ImGui.GetStyle();
         var widths = tabs.Select(tab => MathF.Ceiling(ImGui.CalcTextSize(L.T($"tab.{tab.Key}")).X + 2 * style.FramePadding.X)).ToArray();
@@ -585,7 +588,7 @@ public sealed class MainWindow : Window
         var snapshots = ledger.RetainerMarketSnapshots().Where(s => character == null || s.Character == character).ToList();
         var sales = retainerSalesCache.Get(BaseKey(), () => ledger.EntriesSnapshot()
             .Where(e => e.Source == EntrySources.Retainer && e.Kind == EntryKind.Sale &&
-                (character == null || e.Character == character))
+                (character == null || e.Character == character) && (config.ShowConsolidationRows || !e.IsTransfer))
             .OrderByDescending(e => e.TimeUtc).ToList());
         var known = ledger.RetainerList(character);
         var retainers = snapshots.Select(s => (s.Character, s.Retainer))
@@ -1387,7 +1390,8 @@ public sealed class MainWindow : Window
             var income = new Dictionary<string, (long Sum, DateTime Last)>();
             foreach (var e in ledger.EntriesSnapshot())
             {
-                if (e.Source != EntrySources.Retainer || e.Kind != EntryKind.Sale || !range.Contains(e.TimeUtc)) continue;
+                // Consolidation sales are not retainer income; they are counted on the Consolidation tab only.
+                if (e.Source != EntrySources.Retainer || e.Kind != EntryKind.Sale || e.IsTransfer || !range.Contains(e.TimeUtc)) continue;
                 if (ch != null && e.Character != ch) continue;
 
                 var rn = RetainerOf(e);
@@ -1469,13 +1473,14 @@ public sealed class MainWindow : Window
         var kindNames = KindNames();
 
         var all = salesCache.Get(BaseKey(), () => ledger.EntriesSnapshot()
-            .Where(e => !e.IsExpenseEntry && range.Contains(e.TimeUtc) && (ch == null || e.Character == ch))
+            .Where(e => !e.IsExpenseEntry && range.Contains(e.TimeUtc) && (ch == null || e.Character == ch) &&
+                (config.ShowConsolidationRows || !e.IsTransfer))
             .OrderByDescending(e => e.TimeUtc).ToList());
         var matching = all.Where(e => (salesSource == null || e.Source == salesSource) &&
             (Contains(L.ItemName(e.ItemName), search) ||
              (e.ItemName == SpecialItems.MarketPurchaseBatch && Contains(e.Note, search)))).ToList();
         var sold = matching.Where(e => e.Kind == EntryKind.Sale).Sum(e => e.CountedGil);
-        var bought = matching.Where(e => e.Kind == EntryKind.Purchase).Sum(e => e.TotalGil);
+        var bought = matching.Where(e => e.Kind == EntryKind.Purchase).Sum(e => e.CountedGil + (e.PossibleDuplicatePayout ? e.TotalGil : 0));
         bool MatchesType(LedgerEntry e) => kindFilter == 0 || (int)e.Kind == kindFilter - 1;
         Summary(TypeCard("card.revenue", sold, Ui.Good, EntryKind.Sale, "filter.showSales"),
             TypeCard("card.expenses", bought, Ui.Bad, EntryKind.Purchase, "filter.showPurchases"),
@@ -1586,7 +1591,9 @@ public sealed class MainWindow : Window
                 var itemDetail = PayoutTooltip(e);
                 if (!string.IsNullOrEmpty(e.Note))
                     itemDetail = itemDetail == null ? e.Note : $"{e.Note}\n{itemDetail}";
-                TableCell(L.ItemName(e.ItemName) + Ui.HqSuffix(e.IsHq), detail: itemDetail);
+                if (e.IsTransfer)
+                    itemDetail = itemDetail == null ? L.T("transfer.rowNote") : $"{L.T("transfer.rowNote")}\n{itemDetail}";
+                TableCell(L.ItemName(e.ItemName) + Ui.HqSuffix(e.IsHq), e.IsTransfer ? Ui.Dim : null, itemDetail);
                 PayoutContext(e);
                 var combined = e.ItemName == SpecialItems.MarketPurchaseBatch;
                 TableCell(combined ? "–" : e.Quantity.ToString());
@@ -1595,7 +1602,8 @@ public sealed class MainWindow : Window
                     ? L.F("sales.reportedPrice", Ui.Gil(reported)) : null;
                 if (e.PossibleDuplicatePayout)
                     priceDetail = L.F("payout.excluded", Ui.Gil(e.TotalGil));
-                TableCell(Ui.Gil(e.TotalGil), e.PossibleDuplicatePayout ? Ui.Dim : amountColor, priceDetail);
+                if (e.IsTransfer) priceDetail = L.F("transfer.excluded", Ui.Gil(e.TotalGil));
+                TableCell(Ui.Gil(e.TotalGil), e.PossibleDuplicatePayout || e.IsTransfer ? Ui.Dim : amountColor, priceDetail);
                 TableCell(e.Character, Ui.Dim);
                 TableCell(L.Source(e.Source), Ui.Dim);
                 if (ImGui.TableNextColumn()) EntryActions(e, ref toDelete);
@@ -1651,7 +1659,7 @@ public sealed class MainWindow : Window
                 if (config.DealsUseOwnItems)
                 {
                     own = ledger.EntriesSnapshot()
-                        .Where(e => e.Kind == EntryKind.Sale && e.ItemId != 0 && !e.IsExpenseEntry)
+                        .Where(e => e.Kind == EntryKind.Sale && e.ItemId != 0 && !e.IsExpenseEntry && !e.IsTransfer)
                         .GroupBy(e => e.ItemId)
                         .OrderByDescending(g => g.Max(x => x.TimeUtc))
                         .Take(40)
@@ -2788,7 +2796,7 @@ public sealed class MainWindow : Window
     {
         if (ImGui.Button(L.T("btn.export") + "##gl_export"))
         {
-            try { exportInfo = L.F("export.saved", ledger.ExportCsv(SelectedChar())); }
+            try { exportInfo = L.F("export.saved", ledger.ExportCsv(SelectedChar(), config.ShowConsolidationRows)); }
             catch (Exception ex) { exportInfo = L.F("export.failed", ex.Message); }
         }
         if (exportInfo.Length > 0) ImGui.TextWrapped(exportInfo);

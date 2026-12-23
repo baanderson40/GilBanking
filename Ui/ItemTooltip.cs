@@ -226,7 +226,7 @@ public sealed unsafe class ItemTooltip : IDisposable
         if (ownSalesKey != salesKey)
         {
             ownSales = ledger.EntriesSnapshot().Where(e => e.Kind == EntryKind.Sale && e.ItemId == itemId &&
-                !e.PossibleDuplicatePayout).ToList();
+                !e.PossibleDuplicatePayout && !e.IsTransfer).ToList();
             ownSalesKey = salesKey;
         }
 

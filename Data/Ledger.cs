@@ -119,6 +119,11 @@ public sealed class Ledger
         {
             Data = loaded;
             Revision++;
+            // Transfers made before taxes and item names were booked are corrected once, at load.
+            MatchTransfers();
+            foreach (var transfer in Data.Transfers.Where(t => !t.Complete && !t.Cancelled))
+                Plugin.Log?.Debug($"[Consolidation] transfer {transfer.ItemName} {transfer.From} → {transfer.To} still open: " +
+                    $"purchase {(transfer.PurchaseEntryId == null ? "unlinked" : "linked")}, sale {(transfer.SaleEntryId == null ? "unlinked" : "linked")}");
         }
     }
 
@@ -185,6 +190,7 @@ public sealed class Ledger
         ActiveRetainerBalances = new(Data.ActiveRetainerBalances),
         PendingRetainerListings = new(Data.PendingRetainerListings),
         UnresolvedPurchaseEvidence = new(Data.UnresolvedPurchaseEvidence),
+        Transfers = Data.Transfers.Select(t => t.Copy()).ToList(),
         Sessions = Data.Sessions.ToDictionary(k => k.Key, v => new DaySession { Day = v.Value.Day, StartGil = v.Value.StartGil }),
     };
 
@@ -334,7 +340,67 @@ public sealed class Ledger
     private static readonly TimeSpan DirectSaleSettleWindow = TimeSpan.FromSeconds(4);
     private DateTime? retainerReconcileAfter = DateTime.UtcNow;
 
+    private sealed record PurchaseHint(string Character, uint ItemId, string ItemName, int Quantity, long Cost, DateTime At);
+
+    private readonly List<PurchaseHint> purchaseHints = [];
+    private static readonly TimeSpan PurchaseHintWindow = TimeSpan.FromSeconds(90);
+
+    private static bool Unitemized(LedgerEntry e) =>
+        e.Kind == EntryKind.Purchase && e.Source == EntrySources.Market && e.ItemId == 0 && string.IsNullOrWhiteSpace(e.ItemName);
+
+    /// <summary>
+    /// The purchaser knows exactly what it bought. Names the matching unitemized Market debit (same character, exact cost),
+    /// whether the debit was recorded before or after this call.
+    /// </summary>
+    public void HintPurchase(string character, uint itemId, string itemName, int quantity, long cost)
+    {
+        lock (sync)
+        {
+            var now = DateTime.UtcNow;
+            purchaseHints.RemoveAll(h => now - h.At > PurchaseHintWindow);
+            for (var i = Data.Entries.Count - 1; i >= 0 && i >= Data.Entries.Count - 60; i--)
+            {
+                var existing = Data.Entries[i];
+                if (!Unitemized(existing) || existing.Character != character || existing.TotalGil != cost ||
+                    (now - existing.TimeUtc).Duration() > PurchaseHintWindow) continue;
+                existing.ItemId = itemId;
+                existing.ItemName = itemName;
+                existing.Quantity = Math.Max(1, quantity);
+                Plugin.Log?.Debug($"[Purchases] hint named an existing debit: {quantity} × {itemName} for {cost} gil ({character})");
+                MarkDirty();
+                MatchTransfers();
+                return;
+            }
+            purchaseHints.Add(new PurchaseHint(character, itemId, itemName, quantity, cost, now));
+            Plugin.Log?.Debug($"[Purchases] hint stored: {quantity} × {itemName} for {cost} gil ({character})");
+        }
+    }
+
+    private void ApplyPurchaseHint(LedgerEntry e)
+    {
+        if (!Unitemized(e)) return;
+        var index = purchaseHints.FindIndex(h => h.Character == e.Character && h.Cost == e.TotalGil &&
+            (DateTime.UtcNow - h.At) <= PurchaseHintWindow);
+        if (index < 0) return;
+        var hint = purchaseHints[index];
+        purchaseHints.RemoveAt(index);
+        e.ItemId = hint.ItemId;
+        e.ItemName = hint.ItemName;
+        e.Quantity = Math.Max(1, hint.Quantity);
+        Plugin.Log?.Debug($"[Purchases] hint named a new debit: {hint.Quantity} × {hint.ItemName} for {hint.Cost} gil ({e.Character})");
+    }
+
     public void AddEntry(LedgerEntry e)
+    {
+        lock (sync)
+        {
+            ApplyPurchaseHint(e);
+            AddEntryCore(e);
+            MatchTransfers();
+        }
+    }
+
+    private void AddEntryCore(LedgerEntry e)
     {
         lock (sync)
         {
@@ -1051,7 +1117,12 @@ public sealed class Ledger
         if (ProtectSales) return;
         lock (sync)
         {
-            if (Data.Entries.RemoveAll(e => e.Id == id) > 0) MarkDirty();
+            var removed = Data.Entries.Find(e => e.Id == id);
+            if (removed == null) return;
+            Data.Entries.RemoveAll(e => e.Id == id);
+            ClearTransferLink(removed);
+            ReconcileTransferBooks();
+            MarkDirty();
         }
     }
 
@@ -1156,6 +1227,8 @@ public sealed class Ledger
         lock (sync)
         {
             Data.Entries.RemoveAll(e => (e.Correction?.Character ?? e.Character) == character);
+            foreach (var transfer in Data.Transfers.Where(t => t.From == character || t.To == character).ToList())
+                RemoveTransferLocked(transfer);
             Data.UnresolvedPurchaseEvidence.RemoveAll(e => e.Character == character);
             Data.Snapshots.Remove(character);
             Data.Retainers.Remove(character);
@@ -1289,10 +1362,248 @@ public sealed class Ledger
             }
 
             Data.Entries.RemoveAll(e => ids.Contains(e.Id));
+            // A transfer link follows a one-to-one replacement. A split or merged payout needs a new match.
+            var tagged = existing.Where(e => e.IsTransfer).ToList();
+            if (tagged.Count == 1 && replacements.Count == 1 && !replacements[0].IsTransfer)
+            {
+                var transfer = Data.Transfers.Find(t => t.Id == tagged[0].TransferId);
+                replacements[0] = replacements[0].WithTransfer(tagged[0].TransferId);
+                if (transfer != null)
+                {
+                    if (transfer.PurchaseEntryId == tagged[0].Id) transfer.PurchaseEntryId = replacements[0].Id;
+                    if (transfer.SaleEntryId == tagged[0].Id) transfer.SaleEntryId = replacements[0].Id;
+                }
+            }
+            else
+            {
+                foreach (var entry in tagged)
+                {
+                    var transfer = Data.Transfers.Find(t => t.Id == entry.TransferId);
+                    if (transfer?.PurchaseEntryId == entry.Id) transfer.PurchaseEntryId = null;
+                    if (transfer?.SaleEntryId == entry.Id) transfer.SaleEntryId = null;
+                }
+            }
             Data.Entries.AddRange(replacements);
+            MarkDirty();
+            MatchTransfers();
+            return true;
+        }
+    }
+
+    // ---------- Gil consolidation transfers ----------
+
+    public List<GilTransfer> TransfersSnapshot()
+    {
+        lock (sync) return Data.Transfers.Select(t => t.Copy()).OrderByDescending(t => t.CreatedUtc).ToList();
+    }
+
+    /// <summary>Records a planned move. Nothing is listed or bought by the plugin.</summary>
+    public GilTransfer? CreateTransfer(string from, string to, uint itemId, string itemName, int quantity,
+        long unitPrice, int taxPercent, int buyerTaxPercent = 0)
+    {
+        if (string.IsNullOrWhiteSpace(from) || string.IsNullOrWhiteSpace(to) || from == to || quantity < 1 ||
+            unitPrice < 1 || unitPrice > Consolidation.MaxUnitPrice) return null;
+        lock (sync)
+        {
+            // Open transfers may share an item, but never the same item, quantity and price, so each purchase
+            // identifies one listing.
+            if (itemId == 0 || Data.Transfers.Any(t => !t.Complete && t.ItemId == itemId && t.Quantity == quantity &&
+                    t.UnitPrice == unitPrice)) return null;
+            var transfer = new GilTransfer
+            {
+                From = from, To = to, ItemId = itemId, ItemName = itemName, Quantity = quantity,
+                UnitPrice = unitPrice, TaxPercent = Math.Clamp(taxPercent, 0, 100), BuyerTaxPercent = Math.Clamp(buyerTaxPercent, 0, 100),
+            };
+            Data.Transfers.Add(transfer);
+            MarkDirty();
+            MatchTransfers();
+            return transfer.Copy();
+        }
+    }
+
+    /// <summary>Items already used by a transfer that isn't finished.</summary>
+    public List<(uint Item, int Quantity, long Unit, bool Listed)> OpenTransferListings()
+    {
+        lock (sync)
+            return Data.Transfers.Where(t => !t.Complete).Select(t => (t.ItemId, t.Quantity, t.UnitPrice, t.ListedUtc != null)).ToList();
+    }
+
+    /// <summary>Marks a transfer as listed once the listing was seen on the retainer's board.</summary>
+    public bool MarkTransferListed(Guid transferId, DateTime listedUtc)
+    {
+        lock (sync)
+        {
+            var transfer = Data.Transfers.Find(t => t.Id == transferId);
+            if (transfer == null || transfer.ListedUtc != null) return false;
+            transfer.ListedUtc = listedUtc;
             MarkDirty();
             return true;
         }
+    }
+
+    /// <summary>Entries that could still be linked by hand to one side of a transfer, newest first.</summary>
+    public List<LedgerEntry> TransferCandidates(Guid transferId, bool purchaseSide, int max = 20)
+    {
+        lock (sync)
+        {
+            var transfer = Data.Transfers.Find(t => t.Id == transferId);
+            if (transfer == null) return [];
+            return EffectiveEntries().Where(e => !e.IsTransfer && !e.PossibleDuplicatePayout && !e.IsExpenseEntry &&
+                    e.TimeUtc >= transfer.CreatedUtc &&
+                    (purchaseSide ? e.Kind == EntryKind.Purchase && e.Character == transfer.From
+                                  : e.Kind == EntryKind.Sale && e.Character == transfer.To))
+                .OrderByDescending(e => e.TimeUtc).Take(max).ToList();
+        }
+    }
+
+    /// <summary>Links one entry to the side of a transfer that matches its kind and character.</summary>
+    public bool LinkTransferEntry(Guid transferId, Guid entryId)
+    {
+        lock (sync)
+        {
+            var transfer = Data.Transfers.Find(t => t.Id == transferId);
+            var index = Data.Entries.FindIndex(e => e.Id == entryId);
+            if (transfer == null || index < 0 || Data.Entries[index].IsTransfer) return false;
+            var effective = Data.Entries[index].Effective();
+            if (effective.PossibleDuplicatePayout || effective.IsExpenseEntry) return false;
+            if (effective.Kind == EntryKind.Purchase && effective.Character == transfer.From && transfer.PurchaseEntryId == null)
+                transfer.PurchaseEntryId = entryId;
+            else if (effective.Kind == EntryKind.Sale && effective.Character == transfer.To && transfer.SaleEntryId == null)
+                transfer.SaleEntryId = entryId;
+            else return false;
+            Data.Entries[index] = Data.Entries[index].WithTransfer(transferId);
+            ReconcileTransferBooks();
+            MarkDirty();
+            return true;
+        }
+    }
+
+    /// <summary>Removes a transfer and returns its linked entries to normal income and expenses.</summary>
+    public bool RemoveTransfer(Guid transferId)
+    {
+        lock (sync)
+        {
+            var transfer = Data.Transfers.Find(t => t.Id == transferId);
+            if (transfer == null) return false;
+            RemoveTransferLocked(transfer);
+            MarkDirty();
+            return true;
+        }
+    }
+
+    private void RemoveTransferLocked(GilTransfer transfer)
+    {
+        for (var i = 0; i < Data.Entries.Count; i++)
+            if (Data.Entries[i].TransferId == transfer.Id) Data.Entries[i] = Data.Entries[i].WithTransfer(null);
+        Data.Entries.RemoveAll(e => transfer.TaxEntryIds.Contains(e.Id));
+        Data.Transfers.Remove(transfer);
+    }
+
+    private void ClearTransferLink(LedgerEntry entry)
+    {
+        if (entry.TransferId is not { } id || Data.Transfers.Find(t => t.Id == id) is not { } transfer) return;
+        if (transfer.PurchaseEntryId == entry.Id) transfer.PurchaseEntryId = null;
+        if (transfer.SaleEntryId == entry.Id) transfer.SaleEntryId = null;
+    }
+
+    /// <summary>
+    /// Links a transfer side only when exactly one entry fits and no other open transfer could claim it.
+    /// Anything else stays untagged so it can be linked by hand.
+    /// </summary>
+    private void MatchTransfers()
+    {
+        var open = Data.Transfers.Where(t => !t.Complete).ToList();
+        var changed = false;
+        foreach (var transfer in open)
+        {
+            changed |= LinkSide(transfer, open, purchaseSide: true);
+            changed |= LinkSide(transfer, open, purchaseSide: false);
+        }
+        changed |= ReconcileTransferBooks();
+        if (changed) MarkDirty();
+    }
+
+    /// <summary>
+    /// Keeps the books of linked transfers right: a linked purchase takes the transfer's item, and a finished transfer
+    /// books its taxes as "Other" expenses. A transfer that is no longer finished loses them again.
+    /// </summary>
+    private bool ReconcileTransferBooks()
+    {
+        var changed = false;
+        foreach (var transfer in Data.Transfers)
+        {
+            var purchaseIndex = transfer.PurchaseEntryId is { } pid ? Data.Entries.FindIndex(e => e.Id == pid) : -1;
+            if (purchaseIndex >= 0 && Data.Entries[purchaseIndex].ItemId == 0 &&
+                string.IsNullOrWhiteSpace(Data.Entries[purchaseIndex].ItemName) &&
+                Data.Entries[purchaseIndex].Correction == null)
+            {
+                Data.Entries[purchaseIndex].ItemId = transfer.ItemId;
+                Data.Entries[purchaseIndex].ItemName = transfer.ItemName;
+                Data.Entries[purchaseIndex].Quantity = Math.Max(1, transfer.Quantity);
+                Plugin.Log?.Debug($"[Consolidation] named the purchase of transfer {transfer.ItemName} ({transfer.From})");
+                changed = true;
+            }
+
+            if (!transfer.Complete)
+            {
+                if (transfer.TaxEntryIds.Count > 0)
+                {
+                    Data.Entries.RemoveAll(e => transfer.TaxEntryIds.Contains(e.Id));
+                    transfer.TaxEntryIds.Clear();
+                    changed = true;
+                }
+                continue;
+            }
+            if (transfer.TaxEntryIds.Count > 0) continue;
+
+            var purchase = Data.Entries.Find(e => e.Id == transfer.PurchaseEntryId)?.Effective();
+            var sale = Data.Entries.Find(e => e.Id == transfer.SaleEntryId)?.Effective();
+            if (purchase == null || sale == null) continue;
+            var buyerTax = purchase.TotalGil - transfer.Total;
+            var sellerTax = transfer.Total - sale.TotalGil;
+            string Detail(string kind) =>
+                $"Consolidation: {transfer.Quantity} × {transfer.ItemName}, {transfer.From} → {transfer.To} ({kind})";
+            Plugin.Log?.Debug($"[Consolidation] booking taxes for {transfer.ItemName}: buyer {Math.Max(0, buyerTax)}, seller {Math.Max(0, sellerTax)}");
+            if (buyerTax > 0) BookTax(transfer, purchase.Character, buyerTax, sale.TimeUtc, Detail("buyer tax"));
+            if (sellerTax > 0) BookTax(transfer, sale.Character, sellerTax, sale.TimeUtc, Detail("seller tax"));
+            changed = true;
+        }
+        return changed;
+    }
+
+    private void BookTax(GilTransfer transfer, string character, long amount, DateTime at, string detail)
+    {
+        var entry = new LedgerEntry
+        {
+            TimeUtc = at, Kind = EntryKind.Purchase, ItemName = SpecialItems.Other, Quantity = 1, TotalGil = amount,
+            Character = character, Source = EntrySources.Other, Note = detail,
+        };
+        Data.Entries.Add(entry);
+        transfer.TaxEntryIds.Add(entry.Id);
+    }
+
+    private bool LinkSide(GilTransfer transfer, List<GilTransfer> open, bool purchaseSide)
+    {
+        if ((purchaseSide ? transfer.PurchaseEntryId : transfer.SaleEntryId) != null) return false;
+        bool Fits(GilTransfer t, LedgerEntry e) => purchaseSide ? Consolidation.IsPurchaseCandidate(t, e) : Consolidation.IsSaleCandidate(t, e);
+
+        var matches = new List<int>();
+        for (var i = 0; i < Data.Entries.Count; i++)
+            if (Fits(transfer, Data.Entries[i].Effective())) matches.Add(i);
+        if (matches.Count != 1) return false;
+
+        var index = matches[0];
+        var effective = Data.Entries[index].Effective();
+        foreach (var other in open)
+        {
+            if (other == transfer || (purchaseSide ? other.PurchaseEntryId : other.SaleEntryId) != null) continue;
+            if (Fits(other, effective)) return false;
+        }
+
+        if (purchaseSide) transfer.PurchaseEntryId = Data.Entries[index].Id;
+        else transfer.SaleEntryId = Data.Entries[index].Id;
+        Data.Entries[index] = Data.Entries[index].WithTransfer(transfer.Id);
+        return true;
     }
 
     public List<string> Characters()
@@ -1313,7 +1624,12 @@ public sealed class Ledger
     private static bool Match(string? filter, string c) => filter == null || filter == c;
 
     private static bool CountsInOverview(LedgerEntry entry, string? ch, LedgerPeriod period)
-        => !entry.PossibleDuplicatePayout && period.Contains(entry.TimeUtc) && Match(ch, entry.Character);
+        => !entry.PossibleDuplicatePayout && !entry.IsTransfer && period.Contains(entry.TimeUtc) && Match(ch, entry.Character);
+
+    /// <summary>Net gil an entry moved between the player's own characters (positive = received).</summary>
+    private long TransferNet(string? ch, LedgerPeriod period) => EffectiveEntries()
+        .Where(e => e.IsTransfer && !e.PossibleDuplicatePayout && period.Contains(e.TimeUtc) && Match(ch, e.Character))
+        .Sum(e => e.Kind == EntryKind.Sale ? e.TotalGil : -e.TotalGil);
 
     public Totals GetTotals(string? ch, LedgerPeriod period)
     {
@@ -1361,10 +1677,18 @@ public sealed class Ledger
             var days = Math.Max(1, (last - first).Days + 1);
             var income = new long[days];
             var expenses = new long[days];
+            var transfers = new long[days];
 
             // Ein Durchlauf über alle Einträge statt einem pro Tag.
             foreach (var e in EffectiveEntries())
             {
+                if (e.IsTransfer && !e.PossibleDuplicatePayout && period.Contains(e.TimeUtc) && Match(ch, e.Character))
+                {
+                    var transferIndex = (Clock.LocalDay(e.TimeUtc) - first).Days;
+                    if (transferIndex >= 0 && transferIndex < days)
+                        transfers[transferIndex] += e.Kind == EntryKind.Sale ? e.TotalGil : -e.TotalGil;
+                    continue;
+                }
                 if (!CountsInOverview(e, ch, period)) continue;
                 var idx = (Clock.LocalDay(e.TimeUtc) - first).Days;
                 if (idx < 0 || idx >= days) continue;
@@ -1399,8 +1723,9 @@ public sealed class Ledger
             }
 
             var result = new List<(DateTime, long, long, long?)>(days);
+            // Wallet change is compared with recorded activity, so consolidation transfers are taken out of it.
             for (var i = 0; i < days; i++)
-                result.Add((first.AddDays(i), income[i], expenses[i], wallet[i]));
+                result.Add((first.AddDays(i), income[i], expenses[i], wallet[i] is long change ? change - transfers[i] : null));
             return result;
         }
     }
@@ -1412,7 +1737,7 @@ public sealed class Ledger
             var map = new Dictionary<string, ItemStat>();
             foreach (var e in EffectiveEntries().OrderBy(e => e.TimeUtc))
             {
-                if (!period.Contains(e.TimeUtc) || !Match(ch, e.Character)) continue;
+                if (!period.Contains(e.TimeUtc) || !Match(ch, e.Character) || e.IsTransfer) continue;
                 if (highQuality.HasValue && (e.IsHq != highQuality.Value || (e.ItemId == 0 && !e.IsHq))) continue;
                 if (e.IsExpenseEntry || SpecialItems.IsRetainerLump(e.ItemName) ||
                     e.ItemName == SpecialItems.MarketPurchaseBatch) continue;
@@ -1523,7 +1848,8 @@ public sealed class Ledger
                 var partialCoverage = wallet != null && (fromUtc != DateTime.MinValue
                     ? wallet.OpeningUtc > fromUtc || wallet.Latest.TimeUtc < fromUtc
                     : EffectiveEntries().Any(e => CountsInOverview(e, key, period) && e.TimeUtc < wallet.OpeningUtc));
-                rows.Add(new CharacterReconciliation(key, GetTotals(key, period), wallet, partialCoverage));
+                rows.Add(new CharacterReconciliation(key, GetTotals(key, period), wallet, partialCoverage,
+                    TransferNet(key, period)));
             }
             return rows;
         }
@@ -1611,14 +1937,14 @@ public sealed class Ledger
         }
     }
 
-    public string ExportCsv(string? ch)
+    public string ExportCsv(string? ch, bool includeTransfers = false)
     {
         var dir = ExportDir;
         Directory.CreateDirectory(dir);
         var file = Path.Combine(dir, $"gilbanking_{DateTime.Now:yyyyMMdd_HHmmss}.csv");
         var sb = new StringBuilder();
         sb.AppendLine(L.T("csv.header"));
-        foreach (var e in EntriesSnapshot().Where(e => Match(ch, e.Character)).OrderBy(e => e.TimeUtc))
+        foreach (var e in EntriesSnapshot().Where(e => Match(ch, e.Character) && (includeTransfers || !e.IsTransfer)).OrderBy(e => e.TimeUtc))
         {
             var combined = e.ItemName == SpecialItems.MarketPurchaseBatch;
             var kind = e.Source == EntrySources.Adjustment

@@ -65,8 +65,15 @@ public sealed class LedgerEntry
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool AwaitingDirectSale { get; set; }
 
+    /// <summary>Gil moved between the player's own characters. Visible in lists, but not income or an expense.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? TransferId { get; set; }
+
     [JsonIgnore]
-    public long CountedGil => PossibleDuplicatePayout ? 0 : TotalGil;
+    public bool IsTransfer => TransferId != null;
+
+    [JsonIgnore]
+    public long CountedGil => PossibleDuplicatePayout || IsTransfer ? 0 : TotalGil;
 
     internal LedgerEntry Copy() => (LedgerEntry)MemberwiseClone();
 
@@ -75,6 +82,13 @@ public sealed class LedgerEntry
         var copy = (LedgerEntry)MemberwiseClone();
         copy.PayoutStatus = status;
         copy.MatchingDetails = details ?? MatchingDetails;
+        return copy;
+    }
+
+    internal LedgerEntry WithTransfer(Guid? transferId)
+    {
+        var copy = (LedgerEntry)MemberwiseClone();
+        copy.TransferId = transferId;
         return copy;
     }
 
@@ -176,6 +190,53 @@ public sealed class LedgerData
     public Dictionary<ulong, ActiveRetainerBalance> ActiveRetainerBalances { get; set; } = new();
     public Dictionary<ulong, PendingRetainerListings> PendingRetainerListings { get; set; } = new();
     public List<LedgerEntry> UnresolvedPurchaseEvidence { get; set; } = new();
+    public List<GilTransfer> Transfers { get; set; } = new();
+}
+
+/// <summary>
+/// A planned gil move from an alt to the main character through a market board listing.
+/// The listing is made by the main, the purchase by the alt. Ledger entries are linked by id once matched.
+/// </summary>
+public sealed class GilTransfer
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
+    public string From { get; set; } = "";
+    public string To { get; set; } = "";
+    public uint ItemId { get; set; }
+    public string ItemName { get; set; } = "";
+    public int Quantity { get; set; } = 1;
+    public long UnitPrice { get; set; }
+    public int TaxPercent { get; set; } = 5;
+
+    /// <summary>Tax added to the buyer's price. Transfers saved before this existed have none.</summary>
+    public int BuyerTaxPercent { get; set; }
+    public bool Cancelled { get; set; }
+    public Guid? PurchaseEntryId { get; set; }
+    public Guid? SaleEntryId { get; set; }
+
+    /// <summary>Tax expenses booked for this transfer once both sides are linked. Removed again with the link.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public List<Guid> TaxEntryIds { get; set; } = [];
+
+    /// <summary>When the main's listing was confirmed on the board. Set only after the listing was seen.</summary>
+    public DateTime? ListedUtc { get; set; }
+
+    [JsonIgnore]
+    public long Total => UnitPrice * Quantity;
+
+    /// <summary>What the alt pays: the listed price plus the buyer's tax.</summary>
+    [JsonIgnore]
+    public long BuyerCost => Consolidation.WithBuyerTax(Total, BuyerTaxPercent);
+
+    /// <summary>What the main receives from the board after tax (rounded down).</summary>
+    [JsonIgnore]
+    public long Received => Consolidation.AfterTax(Total, TaxPercent);
+
+    [JsonIgnore]
+    public bool Complete => PurchaseEntryId != null && SaleEntryId != null;
+
+    internal GilTransfer Copy() => (GilTransfer)MemberwiseClone();
 }
 
 public enum RetainerPayoutStatus { Unknown, NoBaseline, WaitingForListings, NoMatch, Ambiguous, DirectSaleOverlap }
@@ -210,9 +271,11 @@ internal sealed record WalletObservation(long OpeningGil, DateTime OpeningUtc, G
     public long Change => Latest.Gil - OpeningGil;
 }
 
-internal sealed record CharacterReconciliation(string Character, Totals Totals, WalletObservation? Wallet, bool PartialCoverage)
+internal sealed record CharacterReconciliation(string Character, Totals Totals, WalletObservation? Wallet, bool PartialCoverage,
+    long TransferNet = 0)
 {
-    public long? Difference => Wallet?.Change - Totals.Net;
+    /// <summary>Wallet change that recorded income, expenses and consolidation transfers do not explain.</summary>
+    public long? Difference => Wallet?.Change - Totals.Net - TransferNet;
 }
 
 public sealed class ItemStat

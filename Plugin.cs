@@ -29,6 +29,10 @@ public sealed class Plugin : IDalamudPlugin
     private readonly WindowSystem windows = new("GilBanking");
     private readonly MainWindow mainWindow;
     private readonly RetainerMarketReader retainerMarketReader;
+    private readonly RetainerLister retainerLister;
+    private readonly MarketPurchaser marketPurchaser;
+    private readonly ConsolidationRun consolidationRun;
+    private readonly MainInventory mainInventory;
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -92,7 +96,15 @@ public sealed class Plugin : IDalamudPlugin
             tracker, ledger, config);
 
         deals = new DealScanner(dataManager, market);
-        mainWindow = new MainWindow(ledger, tracker, chatTracker, config, deals, prices, localMarket);
+        retainerLister = new RetainerLister(framework, gameGui, ledger, tracker.CurrentKey);
+        marketPurchaser = new MarketPurchaser(framework, gameGui, condition, pluginInterface, dataManager, objectTable, ledger,
+            tracker.CurrentKey);
+        marketPurchaser.KeepFloor = character => Consolidation.KeepFor(config, character);
+        mainInventory = new MainInventory(framework, config, tracker.CurrentKey, pluginInterface.GetPluginConfigDirectory());
+        consolidationRun = new ConsolidationRun(framework, gameGui, condition, clientState, pluginInterface, ledger, config, retainerLister, marketPurchaser,
+            mainInventory, tracker.CurrentKey);
+        mainWindow = new MainWindow(ledger, tracker, chatTracker, config, deals, prices, localMarket, retainerLister,
+            marketPurchaser, consolidationRun, mainInventory);
         itemTooltip = new ItemTooltip(gameGui, objectTable, dataManager, framework, addonLifecycle, keyState,
             market, ledger, config, localMarket, tracker.CurrentKey, mainWindow.SelectedPeriod);
         windows.AddWindow(mainWindow);
@@ -146,6 +158,10 @@ public sealed class Plugin : IDalamudPlugin
         // schon entladenen Client treffen).
         marketReader.Dispose();
         retainerMarketReader.Dispose();
+        retainerLister.Dispose();
+        marketPurchaser.Dispose();
+        consolidationRun.Dispose();
+        mainInventory.Dispose();
         chatTracker.SaleNoticeObserved -= tracker.CaptureRetainer;
         chatTracker.BuybackObserved -= tracker.ObserveBuybackNotice;
         chatTracker.Dispose();

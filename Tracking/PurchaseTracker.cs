@@ -24,6 +24,8 @@ internal sealed class PurchaseTracker(Ledger ledger)
     {
         lock (sync)
         {
+            if (entry.Source == EntrySources.Market)
+                Plugin.Log?.Debug($"[Purchases] observed {(fromLog ? "chat log" : "wallet debit")}: {entry.Quantity} × {(string.IsNullOrEmpty(entry.ItemName) ? "(no item)" : entry.ItemName)} for {entry.TotalGil} gil ({entry.Character})");
             var key = (entry.Character, entry.Source, entry.Kind);
             if (!pending.TryGetValue(key, out var observations))
                 pending.Add(key, observations = new List<Observation>());
