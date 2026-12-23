@@ -147,9 +147,11 @@ internal sealed class PurchaseTracker(Ledger ledger)
             return;
         }
 
+        Plugin.Log?.Debug($"[Purchases] deciding: {logs.Count} chat line(s), {wallet.Count} wallet debit(s), allowMarketMatch={allowMarketMatch}");
         if (allowMarketMatch && logs.Count == 1 && wallet.Count == 1 &&
             (logs[0].TimeUtc - wallet[0].TimeUtc).Duration() <= MatchWindow)
         {
+            Plugin.Log?.Debug($"[Purchases] paired {logs[0].ItemName} with a debit of {wallet[0].TotalGil} gil");
             logs[0].TotalGil = wallet[0].TotalGil;
             ledger.AddEntry(logs[0]);
             return;
@@ -180,6 +182,8 @@ internal sealed class PurchaseTracker(Ledger ledger)
                 logs.Remove(log);
             }
         }
+        if (wallet.Count > 0 || logs.Count > 0)
+            Plugin.Log?.Debug($"[Purchases] left unpaired: {wallet.Count} debit(s), {logs.Count} chat line(s)");
         foreach (var entry in wallet) ledger.AddEntry(entry);
         ledger.KeepUnresolvedPurchases(logs);
     }

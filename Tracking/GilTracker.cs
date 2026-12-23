@@ -231,7 +231,8 @@ public sealed unsafe class GilTracker : IDisposable
         var source = id switch
         {
             1687 or 1689 when config.TrackNpcShop => EntrySources.Npc,
-            734 when config.TrackMarketBuys => EntrySources.Market,
+            // 734 names the item and a quantity; 735 is the single-item form ("You purchase a ...") with the item only.
+            734 or 735 when config.TrackMarketBuys => EntrySources.Market,
             1688 when config.TrackNpcShop && selectedRetainer != 0 => EntrySources.SoldToRetainer,
             1688 when config.TrackNpcShop => EntrySources.Npc,
             745 or 748 when config.TrackRetainerSales => EntrySources.Retainer,
@@ -249,7 +250,8 @@ public sealed unsafe class GilTracker : IDisposable
                 return;
 
             var quantity = 1;
-            if (id != 748 && (!message.TryGetIntParameter(retainerMarket ? 2 : 1, out quantity) || quantity <= 0))
+            if (id == 735) quantity = 1;
+            else if (id != 748 && (!message.TryGetIntParameter(retainerMarket ? 2 : 1, out quantity) || quantity <= 0))
                 return;
             var total = 0;
             if (source != EntrySources.Market &&
