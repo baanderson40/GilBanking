@@ -315,8 +315,21 @@ public sealed unsafe class ItemTooltip : IDisposable
             lines.Add(PriceLine(L.T("tip.avgCur"), info.AvgCurrent));
         if (config.TooltipShowAverageSold && info.AvgSold > 0)
             lines.Add(PriceLine(L.T("tip.avgSold"), info.AvgSold));
-        if (config.TooltipShowVelocity && info.SaleVelocity > 0)
-            lines.Add(new Line($"{L.T("tip.velocity")}: {info.SaleVelocity.ToString("0.#", L.Culture)}"));
+        if (config.TooltipShowVelocity)
+        {
+            string Rate(double v) => v.ToString(v >= 100 ? "#,0" : "0.##", L.Culture);
+            if (canHq && info.NqVelocity + info.HqVelocity > 0)
+            {
+                // Same order as the prices: the hovered quality first, the other one when it is shown.
+                var own = hq ? info.HqVelocity : info.NqVelocity;
+                var other = hq ? info.NqVelocity : info.HqVelocity;
+                lines.Add(new Line($"{L.T("tip.velocity")} ({(hq ? "HQ" : "NQ")}): {Rate(own)}"));
+                if (config.TooltipShowOtherQualityPrice)
+                    lines.Add(new Line($"{L.T("tip.velocity")} ({(hq ? "NQ" : "HQ")}): {Rate(other)}"));
+            }
+            else if (info.SaleVelocity > 0)
+                lines.Add(new Line($"{L.T("tip.velocity")}: {Rate(info.SaleVelocity)}"));
+        }
         if (config.TooltipShowAge)
         {
             var age = info.LastUpload ?? (info.Stale ? info.DataUtc : (DateTime?)null);

@@ -31,6 +31,8 @@ public sealed class MarketInfo
     public double AvgCurrent { get; init; }
     public double AvgSold { get; init; }
     public double SaleVelocity { get; init; }
+    public double NqVelocity { get; init; }
+    public double HqVelocity { get; init; }
     public DateTime? LastUpload { get; init; }
 
     /// <summary>Günstigstes Angebot (bei Rechenzentrums-Abfrage mit Weltname).</summary>
@@ -147,7 +149,10 @@ public sealed class UniversalisClient : IDisposable
             var old = prices?.Get(key);
             if (old != null)
             {
-                info = Copy(old, (DateTime.UtcNow - old.FetchedUtc) > Ttl, null);
+                // Entries saved before the sales history was requested have no sale price or velocity; refresh them once.
+                var incomplete = old.AvgSold <= 0 && old.SaleVelocity <= 0;
+                info = Copy(old, incomplete || (DateTime.UtcNow - old.FetchedUtc) > Ttl, null);
+                if (incomplete) info.FetchedUtc = DateTime.MinValue;
                 cache[key] = info;
             }
         }
@@ -291,6 +296,8 @@ public sealed class UniversalisClient : IDisposable
                 MinHq = a.Hq.Min,
                 AvgSold = avgs.Count > 0 ? avgs.Average() : 0,
                 SaleVelocity = a.Nq.Velocity + a.Hq.Velocity,
+                NqVelocity = a.Nq.Velocity,
+                HqVelocity = a.Hq.Velocity,
                 LastUpload = a.Upload,
                 CheapestPrice = mins.Count > 0 ? mins.Min() : 0,
                 CheapestWorld = mins.Count > 0 ? scope : "",
@@ -312,6 +319,9 @@ public sealed class UniversalisClient : IDisposable
         // Mehrere Angebote (statt nur einem): so ist das günstigste NQ- und HQ-Angebot meist schon enthalten
         // und die zusätzlichen Abfragen je Qualität entfallen.
         var url = $"https://universalis.app/api/v2/{Uri.EscapeDataString(scope)}/{itemId}?listings=10&entries=0";
+        // This response carries no usable sale statistics: with entries=0 they are 0, and with entries=N the velocity
+        // is just the quantity of those N sales over the window, so it scales with N. The aggregated endpoint below
+        // supplies the real average sale price and daily velocity.
         try
         {
             var (status, json) = await SendAsync(url, cts.Token).ConfigureAwait(false);
@@ -366,6 +376,21 @@ public sealed class UniversalisClient : IDisposable
                 else { (hqPrice, hqWorld) = await CheapestOfQuality(itemId, scope, true).ConfigureAwait(false); }
             }
 
+            double nqVel = 0, hqVel = 0;
+            try
+            {
+                var agg = await GetAggregatedAsync(scope, new[] { itemId }, cts.Token).ConfigureAwait(false);
+                if (agg != null && agg.TryGetValue(itemId, out var a))
+                {
+                    var sold = new[] { a.Nq.Avg, a.Hq.Avg }.Where(x => x > 0).ToList();
+                    if (sold.Count > 0) avgSold = sold.Average();
+                    nqVel = a.Nq.Velocity;
+                    hqVel = a.Hq.Velocity;
+                }
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { throw; }
+            catch { /* the sale statistics are optional */ }
+
             return new MarketInfo
             {
                 ItemId = itemId,
@@ -376,7 +401,9 @@ public sealed class UniversalisClient : IDisposable
                 MinHq = minHq,
                 AvgCurrent = D(r, "currentAveragePrice"),
                 AvgSold = avgSold,
-                SaleVelocity = D(r, "regularSaleVelocity"),
+                SaleVelocity = nqVel + hqVel,
+                NqVelocity = nqVel,
+                HqVelocity = hqVel,
                 LastUpload = last,
                 CheapestPrice = cheapest,
                 CheapestWorld = cheapestWorld,
